@@ -16,8 +16,13 @@ use crate::db;
 const LOB_LIMIT: usize = 1024 * 1024;
 
 /// One value, chosen by the column's declared type rather than by what the
-/// driver fetched it as.
-pub(super) fn cell(column_type: &OracleType, value: &SqlValue<'_>) -> Result<Value> {
+/// driver fetched it as. `refresh` renews the call timeout before each LOB
+/// round trip.
+pub(super) fn cell(
+    column_type: &OracleType,
+    value: &SqlValue<'_>,
+    refresh: &dyn Fn() -> Result<()>,
+) -> Result<Value> {
     if value.is_null().unwrap_or(true) {
         return Ok(Value::Null);
     }
@@ -39,28 +44,33 @@ pub(super) fn cell(column_type: &OracleType, value: &SqlValue<'_>) -> Result<Val
         OracleType::Raw(_) | OracleType::LongRaw => db::bytes(&get::<Vec<u8>>(value)?),
         OracleType::CLOB => {
             let mut clob = get::<Clob>(value)?;
+            refresh()?;
             let size = size(&clob)?;
             text(lob(
                 &mut clob,
                 size,
+                refresh,
                 |clob| clob.seek_in_chars(SeekFrom::Current(0)),
                 Some(|clob| clob.seek_in_chars(SeekFrom::Current(2))),
             )?)
         }
         OracleType::NCLOB => {
             let mut nclob = get::<Nclob>(value)?;
+            refresh()?;
             let size = size(&nclob)?;
             text(lob(
                 &mut nclob,
                 size,
+                refresh,
                 |nclob| nclob.seek_in_chars(SeekFrom::Current(0)),
                 Some(|nclob| nclob.seek_in_chars(SeekFrom::Current(2))),
             )?)
         }
         OracleType::BLOB => {
             let mut blob = get::<Blob>(value)?;
+            refresh()?;
             let size = size(&blob)?;
-            db::bytes(&lob(&mut blob, size, Seek::stream_position, None)?.0)
+            db::bytes(&lob(&mut blob, size, refresh, Seek::stream_position, None)?.0)
         }
         // CHAR, VARCHAR2, NCHAR, NVARCHAR2, LONG, the intervals, ROWID, XML:
         // the driver's own text of the value.
@@ -144,6 +154,7 @@ fn text((mut bytes, truncated): (Vec<u8>, bool)) -> Value {
 fn lob<R: Read>(
     locator: &mut R,
     size: u64,
+    refresh: &dyn Fn() -> Result<()>,
     at: impl Fn(&mut R) -> std::io::Result<u64>,
     past_pair: Option<fn(&mut R) -> std::io::Result<u64>>,
 ) -> Result<(Vec<u8>, bool)> {
@@ -157,6 +168,7 @@ fn lob<R: Read>(
     };
     let mut stepped = false;
     while bytes.len() <= LOB_LIMIT && at(locator).map_err(broken)? < size {
+        refresh()?;
         match locator.read(&mut chunk[..room]) {
             Ok(0) => break,
             Ok(read) => bytes.extend_from_slice(&chunk[..read]),
@@ -241,10 +253,34 @@ mod tests {
         lob(
             &mut std::io::Cursor::new(data),
             size,
+            &|| Ok(()),
             Seek::stream_position,
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn every_lob_read_renews_the_call_timeout_and_the_deadline_ends_it() {
+        let renewed = std::cell::Cell::new(0);
+        let data = vec![b'x'; 200 * 1024];
+        let refresh = || {
+            renewed.set(renewed.get() + 1);
+            if renewed.get() > 2 {
+                return Err(crate::db::timed_out());
+            }
+            Ok(())
+        };
+        let error = lob(
+            &mut std::io::Cursor::new(&data[..]),
+            data.len() as u64,
+            &refresh,
+            Seek::stream_position,
+            None,
+        )
+        .unwrap_err();
+        assert!(crate::db::is_timeout(&error));
+        assert_eq!(renewed.get(), 3, "two 64 KB reads, then the deadline");
     }
 
     #[test]
@@ -307,6 +343,7 @@ mod tests {
         let (bytes, truncated) = lob(
             &mut clob,
             10,
+            &|| Ok(()),
             |clob| Ok(clob.at as u64),
             Some(|clob| {
                 clob.at += 2;

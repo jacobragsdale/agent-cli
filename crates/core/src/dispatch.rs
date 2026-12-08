@@ -26,7 +26,6 @@ use crate::search;
 use crate::{doctor, hidden, usage};
 
 /// The whole program: `fn main() -> ExitCode { agent_cli_core::run(DOMAINS) }`.
-#[must_use]
 pub fn run(domains: &[Domain]) -> ExitCode {
     let argv: Vec<String> = std::env::args_os()
         .skip(1)
@@ -261,6 +260,8 @@ fn dispatch(
     ctx.command = Some(command.path);
     let result = (command.run)(&ctx, &matches);
     let plans = ctx.take_plans();
+    // A `confirm` scope stopped a change as --dry-run does, and still exits 2.
+    let unconfirmed = ctx.take_unconfirmed();
     let keep_tail = command.path[2] == "logs";
     let printing = ctx.printing();
     let emitted = if plans.is_empty() {
@@ -277,6 +278,8 @@ fn dispatch(
                 None => Err(error),
             },
         }
+    } else if let (Some(failure), Some(_)) = (&unconfirmed, &ctx.globals().output) {
+        Err(failure.clone().into())
     } else if ctx.globals().output.is_some() {
         // The plan is small, and a file would read as the command's answer.
         let refusal = Failure::usage("--dry-run prints its plan; --output has nothing to save");
@@ -284,21 +287,17 @@ fn dispatch(
     } else {
         // The handler stopped at its first change; whatever it made of that
         // error, what it would have done is the answer.
-        let plan = json!({"dry_run": true, "would": plans});
-        writeln!(out, "{}", dumps(&plan, tty)).map_err(Into::into)
+        let plan = json!({"dry_run": unconfirmed.is_none(), "would": plans});
+        let printed = writeln!(out, "{}", dumps(&plan, tty)).map_err(Into::into);
+        match unconfirmed {
+            Some(failure) => printed.and(Err(failure.into())),
+            None => printed,
+        }
     };
     for note in ctx.take_notes() {
         writeln!(err, "{note}")?;
     }
     emitted.map(|()| Exit::Ok)
-}
-
-/// `line` with `flag` added where it is still a flag: before any `--`.
-fn with_flag(line: &str, flag: &str) -> String {
-    match line.split_once(" -- ") {
-        Some((before, after)) => format!("{before} {flag} -- {after}"),
-        None => format!("{line} {flag}"),
-    }
 }
 
 /// Splits the globals out of `argv`, from anywhere on the line up to `--`.
@@ -320,6 +319,7 @@ pub(crate) fn split_globals(argv: &[String]) -> Result<(Globals, Vec<String>), F
             "--raw" => &mut globals.raw,
             "--dry-run" => &mut globals.dry_run,
             "--yes" => &mut globals.yes,
+            "--confirm-prod" => &mut globals.confirm_prod,
             "--reveal" => &mut globals.reveal,
             "--no-cache" => &mut globals.no_cache,
             "-h" | "--help" => &mut globals.help,
@@ -374,13 +374,13 @@ fn precheck(command: &Command, globals: &Globals, command_line: &str) -> Result<
     match command.effect {
         Effect::Destructive if !globals.yes && !globals.dry_run => {
             Err(Failure::usage(format!("`{path}` is destructive; confirm it with --yes"))
-                .hint(format!("{}   (or --dry-run to see it first)", with_flag(command_line, "--yes"))))
+                .hint(format!("{}   (or --dry-run to see it first)", crate::ctx::with_flag(command_line, "--yes"))))
         }
         Effect::Reveal if !globals.reveal && globals.output.is_none() => Err(Failure::usage(format!(
             "`{path}` prints a secret value, and whatever it prints lands in your transcript"
         ))
         .hint(format!(
-            "add --reveal to print it anyway, or --output FILE to write it to a 0600 file and print only the path: {}", with_flag(command_line, "--output FILE")
+            "add --reveal to print it anyway, or --output FILE to write it to a 0600 file and print only the path: {}", crate::ctx::with_flag(command_line, "--output FILE")
         ))),
         _ => Ok(()),
     }

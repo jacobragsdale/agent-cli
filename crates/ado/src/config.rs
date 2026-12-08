@@ -67,7 +67,7 @@ impl Ado {
         .map_err(|why| Failure::setup(format!("[ado]: {why}")))?;
         let mut ado = Self::resolve(
             section,
-            || az_defaults(az_config_path()),
+            || az_defaults(az_config_path(ctx.env("AZURE_CONFIG_DIR"))),
             ctx.config().path(),
         )?;
         // The variable the Azure DevOps CLI extension reads too.
@@ -132,7 +132,9 @@ impl Ado {
     /// The names without a credential, for the overview's status line.
     pub(crate) fn names(config: &agent_cli_core::Config) -> Result<Self> {
         let section: Section = config.section("ado")?;
-        Self::resolve(section, || az_defaults(az_config_path()), config.path())
+        // ponytail: the status line has no Ctx, so it reads az's default
+        // directory and not AZURE_CONFIG_DIR; commands and doctor read both.
+        Self::resolve(section, || az_defaults(az_config_path(None)), config.path())
     }
 
     pub(crate) fn resolve(
@@ -229,8 +231,10 @@ pub(crate) fn az_defaults(path: Option<PathBuf>) -> (Option<String>, Option<Stri
     (org, project)
 }
 
-pub(crate) fn az_config_path() -> Option<PathBuf> {
-    let dir = std::env::var_os("AZURE_CONFIG_DIR").map_or_else(
+/// `az devops configure`'s file, under `AZURE_CONFIG_DIR` (as `ctx.env`
+/// reads it) or `~/.azure`.
+pub(crate) fn az_config_path(dir: Option<String>) -> Option<PathBuf> {
+    let dir = dir.map_or_else(
         || std::env::home_dir().map(|home| home.join(".azure")),
         |dir| Some(PathBuf::from(dir)),
     )?;

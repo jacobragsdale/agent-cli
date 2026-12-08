@@ -13,7 +13,7 @@
 use std::cell::{OnceCell, RefCell};
 
 use agent_cli_core::{
-    Config, Credential, Ctx, Effect, Exit, Failure, Method, Request, Response, Secret,
+    Config, Credential, Ctx, Effect, Exit, Failure, Method, Policy, Request, Response, Secret,
     percent_encode, pick, same_origin, scoped, status_of, utc,
 };
 use anyhow::{Context, Result, bail};
@@ -70,7 +70,9 @@ struct Raw {
     token_env: Option<String>,
     token_cmd: Option<String>,
     token_kv: Option<String>,
-    /// Refuses every change in this instance; overrides `[airflow] read_only`.
+    /// What a change here meets; overrides `[airflow]`'s.
+    policy: Option<Policy>,
+    /// The older spelling of `policy = "read_only"`.
     read_only: Option<bool>,
     k8s_scope: Option<String>,
     k8s_namespace: Option<String>,
@@ -107,8 +109,8 @@ pub(crate) struct Instance {
     /// More than one instance is configured, so a printed command names
     /// this one.
     pub(crate) several: bool,
-    /// The entry's own `read_only`, which core weighs against the section's.
-    pub(crate) read_only: Option<bool>,
+    /// The entry's own policy, which core weighs against the section's.
+    pub(crate) policy: Option<Policy>,
 }
 
 impl Instance {
@@ -318,7 +320,8 @@ impl Raw {
                 .unwrap_or_else(|| CHART_NAMESPACE.to_owned()),
             dags_repo: self.dags_repo.filter(|repo| !repo.trim().is_empty()),
             several: false,
-            read_only: self.read_only,
+            policy: Policy::entry("it", self.policy, self.read_only)
+                .map_err(|failure| failure.message)?,
         })
     }
 }
@@ -354,7 +357,7 @@ impl<'a> Client<'a> {
     /// Every command reaches its instance through here (`open`, `locate`),
     /// so this is where core learns whose `read_only` its writes obey.
     pub(crate) fn new(ctx: &'a Ctx, instance: &'a Instance) -> Self {
-        ctx.enter_scope("airflow instance", &instance.name, instance.read_only);
+        ctx.enter_scope("airflow instance", &instance.name, instance.policy);
         Self {
             ctx,
             instance,

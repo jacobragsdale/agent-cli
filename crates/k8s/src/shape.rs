@@ -3,15 +3,16 @@
 //! without the bookkeeping, and the listing to try when it is not there.
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 
-use agent_cli_core::Ctx;
+use agent_cli_core::{Ctx, Secret};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::kubectl::{Target, items, non_empty};
+use crate::kubectl::{Target, base64_decode, items, non_empty};
 
 /// The kinds with a list of their own, as kubectl's errors name them
 /// (plural), and the resource word of `agent-cli k8s RESOURCE list`.
@@ -248,6 +249,32 @@ pub(crate) fn trim(mut manifest: Value) -> Value {
         }
     }
     manifest
+}
+
+/// A Secret's values taken out of its manifest, so no generic read prints
+/// them: each key of `data` and `stringData` stays, its value replaced by
+/// its size, and the values come back to be compared in memory (a diff's
+/// `Side::secrets`). Only `k8s secret get`, a reveal, prints one.
+pub(crate) fn hide_secret_values(item: &mut Value) -> BTreeMap<String, Option<Secret>> {
+    let mut taken = BTreeMap::new();
+    if item["kind"] != "Secret" {
+        return taken;
+    }
+    for field in ["data", "stringData"] {
+        let Some(values) = item.get_mut(field).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        for (key, value) in values.iter_mut() {
+            let text = value.as_str().unwrap_or_default().to_owned();
+            let bytes = match field {
+                "data" => base64_decode(&text).map_or(text.len(), |bytes| bytes.len()),
+                _ => text.len(),
+            };
+            taken.insert(format!("{field}.{key}"), Some(Secret::new(text)));
+            *value = Value::String(format!("*** ({bytes} bytes)"));
+        }
+    }
+    taken
 }
 
 /// The listing that shows what is there, for kubectl's `pods "x" not found`

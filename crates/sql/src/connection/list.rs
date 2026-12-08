@@ -19,6 +19,9 @@ pub struct ConnectionRow {
     database: Option<String>,
     /// Oracle's service name.
     service: Option<String>,
+    /// Oracle's instance SID, for a connection that names one instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sid: Option<String>,
     /// Empty when an mssql connection signs in as the az login; on postgres
     /// the Entra user or group it signs in as.
     user: String,
@@ -37,6 +40,7 @@ fn connection_list(ctx: &Ctx, _: NoArgs) -> Result<Vec<ConnectionRow>> {
             port: spec.port,
             database: spec.database,
             service: spec.service,
+            sid: spec.sid,
             user: spec.user,
             auth: spec.az.then_some("az"),
         })

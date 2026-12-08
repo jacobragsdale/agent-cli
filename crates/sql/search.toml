@@ -173,3 +173,35 @@ expect = "sql object diff"
 [[query]]
 text = "which postgres connections are configured"
 expect = "sql connection list"
+
+[[query]]
+text = "show the execution plan for this oracle query without running it"
+expect = "sql query explain"
+
+[[query]]
+text = "why is my select slow, is it doing a full table scan"
+expect = "sql query explain"
+
+[[query]]
+text = "explain plan for a sql server query"
+expect = "sql query explain"
+
+[[query]]
+text = "is my query still running on the database after the timeout"
+expect = "sql session list"
+
+[[query]]
+text = "list my active oracle sessions"
+expect = "sql session list"
+
+[[query]]
+text = "find my postgres backend pid in pg_stat_activity"
+expect = "sql session list"
+
+[[query]]
+text = "cancel the runaway query my timed out command left on oracle"
+expect = "sql session cancel"
+
+[[query]]
+text = "kill my stuck sql server session"
+expect = "sql session cancel"

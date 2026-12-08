@@ -155,7 +155,7 @@ password_kv = true            # kv-contoso-dev/agentcli-sql-reporting-prod-passw
 `agent-cli config` prints each name, so whoever adds the entry knows which
 secret to create. The first command that needs it reads the secret with your `az login`
 (which needs the Key Vault Secrets User role on the vault) and keeps it in
-`secrets.toml` beside your config file (mode 0600; agent-cli writes it,
+`secrets.toml` in `~/.local/state/agent-cli/` (`$XDG_STATE_HOME`), never beside your config file (mode 0600; agent-cli writes it,
 nobody edits it). When the kept value stops signing in, because someone
 rotated it, the domain reads Key Vault again and, if the value changed,
 retries once. To read every `*_kv` key again at once:
@@ -168,25 +168,33 @@ It prints one row per key (`section`, `key`, `kv`, `ok`, `changed`), never a
 value; a key that fails keeps its old value. `agent-cli config` shows the
 `*_kv` references and never what `secrets.toml` holds.
 
-### Read only
+### Read only, or a person's yes
 
-`read_only = true` in a section (`[sql]`, `[azure]` for all eight Azure
-domains, `[datadog]`, `[ado]`, …) refuses every change agent-cli would
-make there: exit 2 before anything is sent, naming the scope, with
-`--dry-run` still printing what it would have done. On one entry
-(`[[sql.connection]]`, `[[k8s.scope]]`, `[[airflow.instance]]`,
+`policy` in a section (`[sql]`, `[azure]` for all eight Azure domains, or
+one of them such as `[kv]`, which beats `[azure]`; `[datadog]`, `[ado]`, …)
+says what a change agent-cli would make there meets:
+
+- `"allow"` (the default): it runs; a destructive one still needs `--yes`.
+- `"confirm"`: it prints its plan, as `--dry-run` would, and exits 2 until
+  the agent asks you and runs it again with `--confirm-prod`.
+- `"read_only"`: exit 2 before anything is sent, naming the scope, whatever
+  the flags; `--dry-run` still prints what it would have done.
+
+On one entry (`[[sql.connection]]`, `[[k8s.scope]]`, `[[airflow.instance]]`,
 `[[controlm.instance]]`, `[[redis.instance]]`) it overrides its section's.
-Reading a secret (`kv secret get --reveal`) is a read and still works.
+`read_only = true` is the older spelling of `policy = "read_only"`; both on
+one entry must agree. Reading a secret (`kv secret get --reveal`) is a read
+and still works.
 
-A team's file marks its prod entries read-only. No flag and no
-`AGENT_CLI_*` variable lifts it (a variable that tries is exit 3), since
-those are what an agent can set. A person who needs to change prod adds the
-entry to their own `config.toml` with only the key that differs:
+A team's file marks its prod entries `confirm` or `read_only`. No flag and
+no `AGENT_CLI_*` variable changes it (a variable that tries is exit 3),
+since those are what an agent can set. A person who needs to change prod
+adds the entry to their own `config.toml` with only the key that differs:
 
 ```toml
 [[sql.connection]]
 name = "ledger"
-read_only = false
+policy = "allow"
 ```
 
 On a read-only Oracle connection every read also runs inside `SET
@@ -363,9 +371,12 @@ password = "..."
 
 One `[[sql.connection]]` per database; `--conn` takes its `name`. SQL Server
 takes a SQL login (`trust_cert = true` for a self-signed certificate). Oracle
-takes the service name, not a SID, and needs Oracle Instant Client (Basic or
-Basic Light): unzip it into `oracle_client_dir`. On Ubuntu 24.04 it also needs
-libaio under its old name (see WSL below).
+takes the service name (or `sid = "…"` for an instance with none) and needs
+Oracle Instant Client (Basic or Basic Light): unzip it into
+`oracle_client_dir`. On Ubuntu 24.04 it also needs libaio under its old name
+(see WSL below). Over a VPN or firewall that drops TCP urgent data, a
+statement stopped at `--timeout` can run on: `disable_oob = true` sends the
+break in band, and `agent-cli sql session list` finds what is still running.
 
 ```sh
 agent-cli doctor sql

@@ -17,8 +17,8 @@ pub(crate) fn status(config: &Config) -> String {
 /// The config resolves; a credential is at hand; connection data answers;
 /// the projects exist. Every call is bounded by the doctor's deadline.
 pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
-    let configured =
-        ctx.config().has_section("ado") || az_defaults(az_config_path()) != (None, None);
+    let configured = ctx.config().has_section("ado")
+        || az_defaults(az_config_path(ctx.env("AZURE_CONFIG_DIR"))) != (None, None);
     if !configured {
         return Vec::new();
     }

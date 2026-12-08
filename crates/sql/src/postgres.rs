@@ -10,9 +10,11 @@
 //! Postgres carries on with a statement whose client has gone until it next
 //! writes to it, so at the deadline, and on a signal, a cancel request goes
 //! to the server first (a second connection carrying the session's key),
-//! then the socket is shut. Stopping at `--max-rows` shuts the socket as on
-//! SQL Server: the server stops at its next write, and the next statement
-//! reconnects. A late cancel then has no session left to hit.
+//! then the socket is shut. Stopping at `--max-rows` sends a cancel and
+//! shuts the socket as on SQL Server, and the next statement reconnects. A
+//! late cancel then has no session left to hit. Each session also carries
+//! the deadline as its `statement_timeout`, so the server stops by itself
+//! when no cancel can reach it (the process killed outright).
 //!
 //! A connection the config makes read-only starts with
 //! `default_transaction_read_only=on`, so a write the classifier missed is
@@ -23,6 +25,7 @@ mod tls;
 
 use std::collections::HashMap;
 use std::net::Shutdown;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -148,13 +151,26 @@ impl Session {
             unreachable!("a connect leaves a client and the runtime is only taken by drop");
         };
         let known = self.types.get(sql).cloned();
-        let raced = runtime.block_on(async {
-            tokio::time::timeout_at(deadline.into(), stream(client, sql, known, fetch)).await
-        });
+        let raced = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(async {
+                tokio::time::timeout_at(deadline.into(), stream(client, sql, known, fetch)).await
+            })
+        }));
+        let Ok(raced) = raced else {
+            self.disconnect();
+            return Err(anyhow!(
+                "the Postgres driver failed reading the answer; the session was closed"
+            ));
+        };
         match raced {
             Ok(Ok((ran, types, stopped))) => {
                 self.types.entry(sql.to_owned()).or_insert(types);
                 if stopped {
+                    // The server would go on computing what nobody reads
+                    // until it next writes to the closed socket.
+                    if let Some(key) = locked(&self.cancel).take() {
+                        send_cancel(&key, &self.target);
+                    }
                     self.disconnect();
                 }
                 Ok(ran)
@@ -176,7 +192,15 @@ impl Session {
             unreachable!("the runtime is only taken by drop");
         };
         let opened = runtime.block_on(async {
-            tokio::time::timeout_at(limit.into(), open_client(&self.config, &self.target)).await
+            tokio::time::timeout_at(limit.into(), async {
+                let (client, socket) = open_client(&self.config, &self.target).await?;
+                client
+                    .batch_execute(&statement_timeout(deadline))
+                    .await
+                    .map_err(Why::Postgres)?;
+                Ok((client, socket))
+            })
+            .await
         });
         match opened {
             Ok(Ok((client, socket))) => {
@@ -290,6 +314,16 @@ async fn open_client(
         let _ = connection.await;
     });
     Ok((client, socket))
+}
+
+/// The deadline as the session's own limit on each statement, so the
+/// server stops one by itself even when no cancel reaches it.
+// ponytail: a session setting, so behind PgBouncer in transaction mode it
+// can stay on the server connection for the next client; `options` would
+// not, but PgBouncer refuses those unless told to pass them.
+fn statement_timeout(deadline: Instant) -> String {
+    let left = deadline.saturating_duration_since(Instant::now());
+    format!("set statement_timeout = {}", left.as_millis().max(1))
 }
 
 /// Asks the server to cancel what the session is running, waiting at most
@@ -409,6 +443,11 @@ fn failure(why: &tokio_postgres::Error, sql: &str) -> anyhow::Error {
     if let Some(inner) = db.where_().and_then(|trace| trace.lines().next()) {
         message.push_str(&format!(" ({inner})"));
     }
+    // The session's statement_timeout, the deadline's own: the server
+    // stopped it.
+    if *db.code() == SqlState::QUERY_CANCELED {
+        return db::timed_out();
+    }
     if *db.code() == SqlState::UNDEFINED_TABLE {
         return anyhow::Error::new(db::UnknownObject {
             name: db::UnknownObject::quoted(db.message()),
@@ -435,6 +474,22 @@ mod tests {
         assert_eq!(line_of(wide, u32::try_from(at).unwrap()), 2);
         assert_eq!(line_of(wide, 1), 1);
         assert_eq!(line_of(wide, 10_000), 3, "past the end is the last line");
+    }
+
+    #[test]
+    fn the_server_gets_the_deadline_as_its_statement_timeout() {
+        let set = statement_timeout(Instant::now() + Duration::from_secs(30));
+        let millis: u64 = set
+            .strip_prefix("set statement_timeout = ")
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((29_000..=30_000).contains(&millis), "{set}");
+        assert_eq!(
+            statement_timeout(Instant::now()),
+            "set statement_timeout = 1",
+            "never 0, which is no limit"
+        );
     }
 
     #[test]

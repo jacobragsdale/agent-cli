@@ -85,6 +85,9 @@ pub(crate) struct Prepared<'a> {
     headers: Vec<(String, String)>,
     secret_headers: Vec<(String, Secret)>,
     mint: Option<Box<dyn Fn(bool) -> Result<Secret> + 'a>>,
+    /// `--az`'s resource, whose token [`crate::pin::check`] holds to its
+    /// service's hosts.
+    az: Option<String>,
     tls: Option<Tls>,
     query: Vec<String>,
 }
@@ -219,6 +222,7 @@ impl Fetch {
             headers,
             secret_headers,
             mint,
+            az: self.az.clone(),
             tls,
             query: Vec::new(),
         })
@@ -270,6 +274,9 @@ impl Prepared<'_> {
         body: Body,
         follow: bool,
     ) -> Result<Exchange> {
+        if let Some(resource) = &self.az {
+            crate::pin::check(resource, url)?;
+        }
         let first = url::origin(url);
         let proxy = ctx
             .via(url)?
@@ -322,8 +329,10 @@ impl Prepared<'_> {
                 location: next.clone(),
                 unsigned: url::origin(&next) != first,
             });
-            let keeps = matches!(response.status, 307 | 308)
-                || (method != Method::Post && response.status != 303);
+            // A POST that reads is still a POST to the server: a 301 or 302
+            // turns it into a GET, as browsers and curl do.
+            let posted = matches!(method, Method::Post | Method::Query);
+            let keeps = matches!(response.status, 307 | 308) || (!posted && response.status != 303);
             if !keeps {
                 method = Method::Get;
                 body = Body::None;

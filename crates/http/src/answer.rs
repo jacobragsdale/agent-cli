@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use agent_cli_core::{Ctx, Exit, Failure, Response, failure_message, redact_value};
+use agent_cli_core::{Ctx, Exit, Failure, Response, failure_message, redact, redact_value};
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -234,6 +234,13 @@ fn shaped(ctx: &Ctx, response: &Response, content_type: Option<&str>, limit: usi
         }
         return masked;
     }
+    let masked = redact(text);
+    if masked != text {
+        ctx.note(
+            "[values that look like secrets are masked; --output FILE saves the body as sent]",
+        );
+    }
+    let text = masked.as_str();
     if text.len() > TEXT_MAX {
         let mut end = TEXT_MAX;
         while !text.is_char_boundary(end) {

@@ -16,6 +16,7 @@ mod oracle;
 mod postgres;
 mod query;
 mod schema;
+mod session;
 mod split;
 #[cfg(test)]
 mod testing;
@@ -28,12 +29,15 @@ pub const DOMAIN: Domain = Domain {
     commands: &[
         query::run::QUERY_RUN,
         query::bench::QUERY_BENCH,
+        query::explain::QUERY_EXPLAIN,
         object::list::OBJECT_LIST,
         object::get::OBJECT_GET,
         object::diff::OBJECT_DIFF,
         schema::list::SCHEMA_LIST,
         schema::diff::SCHEMA_DIFF,
         connection::list::CONNECTION_LIST,
+        session::list::SESSION_LIST,
+        session::cancel::SESSION_CANCEL,
     ],
     synonyms: &[
         ("table", &["object"]),

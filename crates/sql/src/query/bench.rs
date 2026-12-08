@@ -22,10 +22,10 @@ pub struct BenchArgs {
     /// each one)
     #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..))]
     runs: u32,
-    /// Keep at most this many rows of each result set, ending the read there
-    /// (default: read every row each run)
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
-    max_rows: Option<u64>,
+    /// Keep at most this many rows of each result set, ending the read there:
+    /// five runs of a whole big table are five full scans
+    #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+    max_rows: u64,
     /// The SQL, or - to read it from stdin
     #[arg(allow_hyphen_values = true, required_unless_present = "sql_file")]
     sql: Option<String>,
@@ -59,9 +59,7 @@ fn query_bench(ctx: &Ctx, args: BenchArgs) -> Result<Bench> {
     let spec = sql.connection(ctx, args.conn.as_deref())?;
     let statements = statements(ctx, args.sql.as_deref(), args.sql_file.as_deref(), spec)?;
     let deadline = ctx.deadline();
-    let cap = args
-        .max_rows
-        .map(|rows| usize::try_from(rows).unwrap_or(usize::MAX));
+    let keep = usize::try_from(args.max_rows).unwrap_or(usize::MAX);
     let mut cut = false;
     // A run the deadline cut off after a write: what it wrote stays.
     let mut cut_after_write = false;
@@ -69,6 +67,7 @@ fn query_bench(ctx: &Ctx, args: BenchArgs) -> Result<Bench> {
     let op = OnConnection {
         spec,
         client_dir: sql.client_dir.as_deref(),
+        action: "sql-query-bench",
         deadline,
         plan: plan(spec, &statements, Some(args.runs)),
         writes: statements.iter().any(|statement| statement.writes),
@@ -80,21 +79,14 @@ fn query_bench(ctx: &Ctx, args: BenchArgs) -> Result<Bench> {
                 let started = Instant::now();
                 let (mut first, mut read, mut wrote) = (None, 0, false);
                 for statement in &statements {
-                    // Nothing kept, everything read: what is timed is the
-                    // server and the wire. Under --max-rows a read keeps
-                    // that many and ends there, as `query run` does.
-                    let fetch = match cap {
-                        None => Fetch {
-                            keep: 0,
-                            stop: false,
-                        },
-                        Some(keep) => Fetch {
-                            keep,
-                            stop: !statement.writes && !wrote,
-                        },
+                    // A read keeps --max-rows and ends there, as `query run`
+                    // does.
+                    let fetch = Fetch {
+                        keep,
+                        stop: !statement.writes && !wrote,
                     };
                     match session.run(&statement.sql, fetch, deadline) {
-                        Ok(ran) if cap.is_some() => {
+                        Ok(ran) => {
                             first = first.or(ran.first_row);
                             cut |= ran.sets.iter().any(|set| set.truncated);
                             read += ran
@@ -102,10 +94,6 @@ fn query_bench(ctx: &Ctx, args: BenchArgs) -> Result<Bench> {
                                 .iter()
                                 .map(|set| set.rows.len() as u64)
                                 .sum::<u64>();
-                        }
-                        Ok(ran) => {
-                            first = first.or(ran.first_row);
-                            read += ran.rows;
                         }
                         Err(error) if db::is_timeout(&error) && !total.is_empty() => {
                             cut_after_write = wrote;
@@ -169,7 +157,7 @@ fn query_bench(ctx: &Ctx, args: BenchArgs) -> Result<Bench> {
 command! {
     pub QUERY_BENCH = ["sql", "query", "bench"], Varies,
     "Time a query over several runs: connect, first row and total latency",
-    keywords: ["benchmark", "timing", "latency", "performance", "slow", "fast", "profile"],
+    keywords: ["benchmark", "timing", "latency", "performance", "slow", "fast", "profile", "analyze", "actual time"],
     example: "sql query bench --conn local-mssql --runs 5 'select count(*) from bench.orders'",
     run: query_bench,
 }

@@ -10,8 +10,8 @@
 use std::cell::RefCell;
 
 use agent_cli_core::{
-    Config, Credential, Ctx, Effect, Exit, Failure, Method, Op, Request, Response, Secret, When,
-    check_base_url, percent_encode, pick, same_origin, status_of, utc, utc_time,
+    Config, Credential, Ctx, Effect, Exit, Failure, Method, Op, Policy, Request, Response, Secret,
+    When, check_base_url, percent_encode, pick, same_origin, status_of, utc, utc_time,
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -40,7 +40,8 @@ struct Raw {
     token_env: Option<String>,
     token_cmd: Option<String>,
     token_kv: Option<String>,
-    /// Refuses every change in this instance; overrides `[controlm] read_only`.
+    /// What a change here meets, over `[controlm]`'s; `read_only` is its older spelling.
+    policy: Option<Policy>,
     read_only: Option<bool>,
     utc_offset: Option<String>,
 }
@@ -74,8 +75,8 @@ pub(crate) struct Instance {
     /// The clock of the Control-M/Servers, which every time the API prints
     /// and takes is on.
     pub(crate) offset: UtcOffset,
-    /// The entry's own `read_only`, which core weighs against the section's.
-    pub(crate) read_only: Option<bool>,
+    /// The entry's own policy, which core weighs against the section's.
+    pub(crate) policy: Option<Policy>,
 }
 
 impl Instance {
@@ -135,7 +136,7 @@ impl Raw {
             base_url,
             auth,
             offset,
-            read_only: self.read_only,
+            policy: Policy::entry("it", self.policy, self.read_only).map_err(|f| f.message)?,
         })
     }
 }
@@ -208,7 +209,6 @@ impl ControlM {
                 "add a [[controlm.instance]]; `agent-cli config example controlm` shows the keys",
             ),
         })?;
-        ctx.enter_scope("controlm instance", &instance.name, instance.read_only);
         Ok(Client::new(ctx, instance))
     }
 }
@@ -228,6 +228,7 @@ pub(crate) struct Client<'a> {
 
 impl<'a> Client<'a> {
     pub(crate) fn new(ctx: &'a Ctx, instance: &'a Instance) -> Self {
+        ctx.enter_scope("controlm instance", &instance.name, instance.policy); // doctor's too
         Self {
             ctx,
             instance,

@@ -22,6 +22,7 @@ use crate::config::Config;
 use crate::error::Failure;
 use crate::http::{Response, Transport, left_before};
 use crate::https::Https;
+use crate::policy::Policy;
 use crate::registry::Effect;
 use crate::secret::{Secret, redact_value};
 
@@ -32,6 +33,8 @@ pub struct Globals {
     pub raw: bool,
     pub dry_run: bool,
     pub yes: bool,
+    /// `--confirm-prod`: a person agreed to a change in a `confirm` scope.
+    pub confirm_prod: bool,
     pub reveal: bool,
     pub no_cache: bool,
     pub help: bool,
@@ -72,7 +75,11 @@ impl Setup {
     #[must_use]
     pub fn from_env() -> Self {
         let config = Config::load();
-        let secrets = config.path().parent().map(|dir| dir.join("secrets.toml"));
+        let state_dir = crate::config::xdg_dir("XDG_STATE_HOME", ".local/state")
+            .map(|dir| dir.join("agent-cli"));
+        // Beside the state, never beside the config: AGENT_CLI_CONFIG may
+        // name a team file in a git checkout.
+        let secrets = state_dir.as_ref().map(|dir| dir.join("secrets.toml"));
         let setup = Self {
             config,
             transport: Box::new(Https::default()),
@@ -80,8 +87,7 @@ impl Setup {
             env: None,
             token: None,
             stdin: None,
-            state_dir: crate::config::xdg_dir("XDG_STATE_HOME", ".local/state")
-                .map(|dir| dir.join("agent-cli")),
+            state_dir,
             secrets,
         };
         #[cfg(feature = "fixtures")]
@@ -150,12 +156,12 @@ impl Meter {
     }
 }
 
-/// The scope a command entered (`sql connection prod`), for `read_only`.
+/// The scope a command entered (`sql connection prod`), for its policy.
 #[derive(Clone, Debug)]
 struct Scope {
     noun: String,
     name: String,
-    read_only: Option<bool>,
+    policy: Option<Policy>,
 }
 
 pub struct Ctx {
@@ -170,6 +176,9 @@ pub struct Ctx {
     /// The command line as typed, for "run it again with --yes".
     command_line: String,
     plans: Mutex<Vec<Value>>,
+    /// A change a `confirm` scope stopped: dispatch prints the plans, then
+    /// exits with this.
+    unconfirmed: Mutex<Option<Failure>>,
     notes: Mutex<Vec<String>>,
     /// The handler wrote `--output` itself ([`Ctx::save`]).
     saved: Mutex<bool>,
@@ -202,6 +211,7 @@ impl Ctx {
             stdin: Mutex::new(setup.stdin),
             command_line: command_line.into(),
             plans: Mutex::new(Vec::new()),
+            unconfirmed: Mutex::new(None),
             notes: Mutex::new(Vec::new()),
             saved: Mutex::new(false),
             tokens: Mutex::new(HashMap::new()),
@@ -387,37 +397,57 @@ impl Ctx {
     /// run), and refused without `--yes` when `effect` is
     /// [`Effect::Destructive`].
     ///
-    /// A change in a scope the config marks `read_only` is refused with exit
-    /// 2 before anything is sent; under `--dry-run` the plan is still printed,
-    /// with a note that it would be refused. A [`Effect::Reveal`] is a read.
+    /// The scope's [`Policy`] comes first. `read_only` refuses the change
+    /// with exit 2 before anything is sent, whatever the flags; `confirm`
+    /// records the plan and stops with exit 2 until `--confirm-prod`. Under
+    /// `--dry-run` the plan is printed with a note saying which would happen.
+    /// A [`Effect::Reveal`] is a read.
     pub fn write<O: Op>(&self, effect: Effect, op: O) -> Result<O::Output> {
-        let refused = match effect {
-            Effect::Reveal => None,
-            _ => self.refusal()?,
+        let (policy, why) = match effect {
+            Effect::Reveal => (Policy::Allow, String::new()),
+            _ => self.guard()?,
         };
+        let unconfirmed = policy == Policy::Confirm && !self.globals.confirm_prod;
         if self.globals.dry_run {
             locked(&self.plans).push(redact_value(op.plan()));
-            if let Some(why) = refused {
-                let note =
-                    format!("[this change would be refused: {why}; agent-cli config shows where]");
-                let mut notes = locked(&self.notes);
-                if !notes.contains(&note) {
-                    notes.push(note);
+            let note = match policy {
+                Policy::ReadOnly => {
+                    format!("[this change would be refused: {why}; agent-cli config shows where]")
                 }
+                Policy::Confirm if unconfirmed => format!(
+                    "[this change needs a person's yes: {why}; ask the user, then add --confirm-prod]"
+                ),
+                _ => String::new(),
+            };
+            let mut notes = locked(&self.notes);
+            if !note.is_empty() && !notes.contains(&note) {
+                notes.push(note);
             }
             return Err(DryRun.into());
         }
-        if let Some(why) = refused {
+        if policy == Policy::ReadOnly {
             return Err(Failure::usage(why)
-                .hint("agent-cli config  (shows where read_only is set; a person lifts it with read_only = false on the entry in their own config.toml)")
+                .hint("agent-cli config  (shows where it is set; a person lifts it with policy = \"allow\" or \"confirm\" on the entry in their own config.toml)")
                 .into());
+        }
+        if unconfirmed {
+            locked(&self.plans).push(redact_value(op.plan()));
+            let failure = Failure::usage(format!(
+                "{why}: prod scope requires human confirmation; ask the user, then re-run with --confirm-prod"
+            ))
+            .hint(format!(
+                "{}   (only after the user agrees to the change printed above)",
+                with_flag(&self.command_line, "--confirm-prod")
+            ));
+            *locked(&self.unconfirmed) = Some(failure.clone());
+            return Err(failure.into());
         }
         if effect == Effect::Destructive && !self.globals.yes {
             return Err(
                 Failure::usage("this change is destructive; confirm it with --yes")
                     .hint(format!(
-                        "{} --yes   (or --dry-run to see it first)",
-                        self.command_line
+                        "{}   (or --dry-run to see it first)",
+                        with_flag(&self.command_line, "--yes")
                     ))
                     .into(),
             );
@@ -426,51 +456,74 @@ impl Ctx {
     }
 
     /// Says which scope this command acts in (`"sql connection"`, `"prod"`)
-    /// and that entry's own `read_only`, which overrides its section's. The
-    /// domain calls it where it picks the scope, before any change.
-    pub fn enter_scope(&self, noun: &str, name: &str, read_only: Option<bool>) {
+    /// and that entry's own policy ([`Policy::entry`]), which overrides its
+    /// section's. The domain calls it where it picks the scope, before any
+    /// change.
+    pub fn enter_scope(&self, noun: &str, name: &str, policy: Option<Policy>) {
         *locked(&self.scope) = Some(Scope {
             noun: noun.to_owned(),
             name: name.to_owned(),
-            read_only,
+            policy,
         });
     }
 
     /// True when the config makes changes here refused: the entered scope's
-    /// `read_only`, else its domain's section's. For a session that can be
+    /// policy, else its domain's section's. For a session that can be
     /// read-only itself (Oracle's `SET TRANSACTION READ ONLY`).
     pub fn read_only(&self) -> Result<bool> {
-        Ok(self.refusal()?.is_some())
+        Ok(self.policy()? == Policy::ReadOnly)
     }
 
-    /// Why a change would be refused, naming the scope; `None` when allowed.
-    fn refusal(&self) -> Result<Option<String>> {
+    /// The policy a change here meets: the entered scope's, else the
+    /// domain's own section's, else the section it shares (`[azure]` for
+    /// `kv`), else `allow`.
+    pub fn policy(&self) -> Result<Policy> {
+        Ok(self.guard()?.0)
+    }
+
+    /// The policy and the words naming where it comes from.
+    fn guard(&self) -> Result<(Policy, String)> {
         let Some([domain, ..]) = self.command else {
-            return Ok(None);
+            return Ok((Policy::Allow, String::new()));
         };
-        let section = crate::config::EXAMPLE_ALIASES
+        let shared = crate::config::EXAMPLE_ALIASES
             .iter()
             .find(|(alias, _)| *alias == domain)
-            .map_or(domain, |(_, section)| *section);
+            .map(|(_, section)| *section);
         let scope = locked(&self.scope).clone();
-        let own = scope.as_ref().and_then(|scope| scope.read_only);
-        let mut inherited = self.config.read_only(section)?;
-        if inherited.is_none() && section != domain {
-            inherited = self.config.read_only(domain)?;
+        let own = scope.as_ref().and_then(|scope| scope.policy);
+        let mut section = domain;
+        let mut inherited = self.config.policy(domain)?;
+        if let (None, Some(shared)) = (inherited, shared) {
+            section = shared;
+            inherited = self.config.policy(shared)?;
         }
-        if !own.or(inherited).unwrap_or(false) {
-            return Ok(None);
-        }
-        Ok(Some(match (scope, own) {
-            (Some(scope), Some(_)) => {
-                format!("{} {} is read-only in the config", scope.noun, scope.name)
+        let Some(policy) = own.or(inherited) else {
+            return Ok((Policy::Allow, String::new()));
+        };
+        let what = match policy {
+            Policy::ReadOnly => "is read-only in the config",
+            Policy::Confirm => "is policy = \"confirm\" in the config",
+            Policy::Allow => "is policy = \"allow\" in the config",
+        };
+        let key = match policy {
+            Policy::ReadOnly => "read_only",
+            _ => "policy",
+        };
+        let why = match (scope, own) {
+            (Some(scope), Some(_)) => format!("{} {} {what}", scope.noun, scope.name),
+            (Some(scope), None) => {
+                format!("{} {} {what} ([{section}] {key})", scope.noun, scope.name)
             }
-            (Some(scope), None) => format!(
-                "{} {} is read-only in the config ([{section}] read_only)",
-                scope.noun, scope.name
-            ),
-            (None, _) => format!("{domain} is read-only in the config ([{section}] read_only)"),
-        }))
+            (None, _) => format!("{domain} {what} ([{section}] {key})"),
+        };
+        Ok((policy, why))
+    }
+
+    /// The refusal a `confirm` scope recorded, for dispatch to exit with
+    /// after printing the plan.
+    pub(crate) fn take_unconfirmed(&self) -> Option<Failure> {
+        locked(&self.unconfirmed).take()
     }
 
     pub(crate) fn transport(&self) -> &dyn Transport {
@@ -506,6 +559,14 @@ impl Ctx {
 
     pub(crate) fn take_notes(&self) -> Vec<String> {
         std::mem::take(&mut *locked(&self.notes))
+    }
+}
+
+/// `line` with `flag` added where it is still a flag: before any `--`.
+pub(crate) fn with_flag(line: &str, flag: &str) -> String {
+    match line.split_once(" -- ") {
+        Some((before, after)) => format!("{before} {flag} -- {after}"),
+        None => format!("{line} {flag}"),
     }
 }
 

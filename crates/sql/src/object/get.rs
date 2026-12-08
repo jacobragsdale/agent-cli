@@ -64,6 +64,7 @@ fn object_get(ctx: &Ctx, args: ObjectGetArgs) -> Result<Object> {
     let op = OnConnection {
         spec,
         client_dir: sql.client_dir.as_deref(),
+        action: "sql-object-get",
         deadline: ctx.deadline(),
         plan,
         writes: false,

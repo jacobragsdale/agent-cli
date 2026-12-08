@@ -8,6 +8,7 @@ use anyhow::Result;
 use crate::diff::{RULES, clean};
 use crate::kind::kind_named;
 use crate::kubectl::At;
+use crate::shape::hide_secret_values;
 
 #[derive(clap::Args)]
 pub struct ObjectDiffArgs {
@@ -33,8 +34,12 @@ fn object_diff(ctx: &Ctx, args: ObjectDiffArgs) -> Result<Diff> {
         } else {
             at.named_cluster(ctx, raw)?
         };
-        let item = target.json(ctx, &["get", &kind.qualified(), &name, "-o", "json"])?;
-        Ok(Side::new(target.id(&item), clean(item, args.diff.all)))
+        let mut item = target.json(ctx, &["get", &kind.qualified(), &name, "-o", "json"])?;
+        let secrets = hide_secret_values(&mut item);
+        Ok(Side {
+            secrets,
+            ..Side::new(target.id(&item), clean(item, args.diff.all))
+        })
     };
     diff(ctx, &args.diff, &RULES, one(&args.left)?, one(&args.right)?)
 }
@@ -71,6 +76,29 @@ mod tests {
                 .iter()
                 .all(|change| !change["path"].as_str().unwrap().starts_with("status")),
             "{got}"
+        );
+    }
+
+    #[test]
+    fn two_secrets_compare_their_values_without_printing_them() {
+        let outcome = k8s(&[
+            "k8s",
+            "object",
+            "diff",
+            "secret",
+            "qa/dev/orders-db",
+            "qa/dev/orders-tls",
+        ]);
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        assert!(
+            !outcome.stdout.contains("aHVudGVyMg=="),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            !outcome.stdout.contains("LS0tLS1CRUdJTg=="),
+            "{}",
+            outcome.stdout
         );
     }
 }

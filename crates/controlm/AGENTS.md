@@ -18,8 +18,8 @@ is `Auth::Anonymous` (no header; a 401 names the keys to add), a username
 alone `Auth::Missing`, an error when a call goes out, so only that
 instance fails. Only under `base_url/` (`same_origin`). A refused kv one
 (`VAULT/SECRET`) is read again and, when Key Vault's value changed, tried
-once more. `read_only` (the entry's, else `[controlm]`'s, read by core)
-refuses changes; `ControlM::open` enters the scope.
+once more. `policy` (the entry's, else `[controlm]`'s, read by core)
+guards changes; `Client::new` enters the scope.
 
 ## Ids
 A run: `SERVER:ORDER_ID` (`job_id`; words get a hint naming `job list

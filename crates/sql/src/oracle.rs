@@ -6,11 +6,15 @@
 //!
 //! The deadline is the connection's call timeout, renewed before each round
 //! trip, so the client itself breaks a call still running at the deadline
-//! and resets the session. Each call also runs on a thread of its own that
-//! the command waits on no longer than [`RESET_WAIT`] past the deadline
-//! ([`db::bounded`]), and a signal breaks the call and waits for that up to
-//! [`BREAK_WAIT`] ([`agent_cli_core::on_stop`]): a server waiting on a lock
-//! or asleep in PL/SQL may not hear a break until the wait ends.
+//! and resets the session. Each call also runs on a thread of its own, and
+//! a call the server has not let go of shortly after the deadline gets a
+//! second break and is waited for ([`cancel`]): a server waiting on a lock
+//! or asleep in PL/SQL may not hear a break until the wait ends, and then
+//! the command says the statement may still be running, and as which
+//! session, rather than that it was cancelled.
+//!
+//! Every session names itself to a DBA (module `agent-cli`, the command as
+//! its action, `conn/user` as client info) and reads its own SID ([`connect`]).
 //!
 //! Autocommit is off and every statement that may write is committed after
 //! it runs: the same as autocommit for DML and DDL, and it lets a `select …
@@ -21,21 +25,24 @@
 //! `SET TRANSACTION READ ONLY`, begun at open and again after any commit: a
 //! write the classifier missed is then ORA-01456 from the server itself.
 
+mod cancel;
 mod cell;
+mod connect;
 
-use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use agent_cli_core::{Exit, Failure, OnStop, Secret, on_stop};
 use anyhow::{Result, anyhow};
+use oracle::Connection as Driver;
 use oracle::oci_attr::DefaultLobPrefetchSize;
-use oracle::{Connection as Driver, InitParams};
 
 use crate::config::{Connection, Kind};
-use crate::db::{self, Fetch, Ran, ResultSet};
+use crate::db::{self, Fetch, Open, Ran, ResultSet};
 use crate::split;
+use cancel::{Ended, State, budget};
 use cell::cell;
+pub use connect::{config_dir, init};
 
 /// How much of each LOB rides along with its row, in the LOB's own unit.
 /// Oracle reserves this per row of the fetch array, so it stays small.
@@ -44,22 +51,21 @@ const LOB_PREFETCH: u32 = 8 * 1024;
 /// Rows per round trip.
 const FETCH_ARRAY: u32 = 500;
 
-/// Long enough for a container still waking up; Easy Connect carries it,
-/// because ODPI-C has no connect timeout of its own.
+/// Long enough for a container still waking up; the connect string carries
+/// it, because ODPI-C has no connect timeout of its own.
 const CONNECT_TIMEOUT_SECS: u64 = 10;
 
-/// How long past the deadline the call timeout's break and reset get: a
-/// round trip.
-const RESET_WAIT: Duration = Duration::from_millis(200);
-
-/// How long a signal's break gets to reach the server and come back.
-const BREAK_WAIT: Duration = Duration::from_secs(1);
+/// What `explain plan` files its rows under in this session's PLAN_TABLE.
+const PLAN_ID: &str = "agent-cli";
 
 pub struct Session {
     driver: Arc<Driver>,
-    /// Held while a call runs, so a break can tell when it has landed.
-    busy: Arc<Mutex<()>>,
+    busy: cancel::Busy,
     read_only: bool,
+    /// The connection's name, for what a timeout says.
+    conn: String,
+    /// The session's SID and, when readable, serial#.
+    ident: Option<(String, Option<String>)>,
     _stop: OnStop,
 }
 
@@ -67,26 +73,15 @@ impl Session {
     pub fn open(
         spec: &Connection,
         password: &Secret,
-        client_dir: Option<&Path>,
+        open: &Open<'_>,
         deadline: Instant,
-        read_only: bool,
     ) -> Result<Self> {
-        init(client_dir)?;
+        init(open.client_dir, open.config_dir)?;
         let seconds = deadline
             .saturating_duration_since(Instant::now())
             .as_secs()
             .clamp(1, CONNECT_TIMEOUT_SECS);
-        // `::1` would read as a host and two ports; Easy Connect brackets it.
-        let host = if spec.host.contains(':') && !spec.host.starts_with('[') {
-            format!("[{}]", spec.host)
-        } else {
-            spec.host.clone()
-        };
-        let connect_string = format!(
-            "//{host}:{}/{}?connect_timeout={seconds}",
-            spec.port,
-            spec.service.as_deref().unwrap_or_default()
-        );
+        let connect_string = connect::connect_string(spec, seconds);
         let (user, password) = (spec.user.clone(), password.clone());
         let mut driver = db::bounded(deadline, move || {
             Driver::connect(&user, password.expose(), &connect_string)
@@ -97,10 +92,8 @@ impl Session {
             Failure::new(
                 if refused { Exit::Setup } else { Exit::Failed },
                 format!(
-                    "cannot connect to {}:{}/{}: {}",
-                    spec.host,
-                    spec.port,
-                    spec.service.as_deref().unwrap_or_default(),
+                    "cannot connect to {}: {}",
+                    connect::address(spec),
                     complaint(&why)
                 ),
             )
@@ -110,123 +103,105 @@ impl Session {
         // Only speed rides on this: a client that refuses it still reads
         // every LOB, a round trip or two slower.
         let _ = driver.set_oci_attr::<DefaultLobPrefetchSize>(&LOB_PREFETCH);
+        connect::attribute(&driver, spec, open.action);
         let driver = Arc::new(driver);
-        let busy = Arc::new(Mutex::new(()));
+        let busy = Arc::new(Mutex::new(State::Idle));
         let (breaker, idle) = (Arc::clone(&driver), Arc::clone(&busy));
         let stop = on_stop(format!("the session on {}", spec.name), move || {
-            interrupt(&breaker, &idle);
-            // Logs off when the break landed; otherwise the exit drops it.
-            let _ = breaker.close();
+            cancel::stop(&breaker, &idle);
         });
-        let session = Self {
+        let mut session = Self {
             driver,
             busy,
-            read_only,
+            read_only: open.read_only,
+            conn: spec.name.clone(),
+            ident: None,
             _stop: stop,
         };
-        if read_only {
-            let driver = Arc::clone(&session.driver);
-            db::bounded(deadline, move || {
-                budget(&driver, deadline)?;
-                read_only_transaction(&driver)
-            })??;
-        }
+        let read_only = open.read_only;
+        // SET TRANSACTION must come first in its transaction.
+        session.ident = session.call(deadline, move |driver| {
+            if read_only {
+                budget(driver, deadline)?;
+                read_only_transaction(driver)?;
+            }
+            budget(driver, deadline)?;
+            Ok(connect::ident(driver))
+        })?;
         Ok(session)
     }
 
     pub fn run(&mut self, sql: &str, fetch: Fetch, deadline: Instant) -> Result<Ran> {
-        let (driver, busy) = (Arc::clone(&self.driver), Arc::clone(&self.busy));
         let (owned, read_only) = (sql.to_owned(), self.read_only);
-        let ran = db::bounded(deadline + RESET_WAIT, move || {
-            let _busy = busy.lock().unwrap_or_else(PoisonError::into_inner);
-            execute(&driver, &owned, fetch, deadline, read_only)
-        });
-        match ran {
-            // The server did not answer the call timeout's break; one more,
-            // not waited for, as the deadline has passed.
-            Err(timed_out) => {
-                let driver = Arc::clone(&self.driver);
-                std::thread::spawn(move || driver.break_execution());
-                Err(timed_out)
+        self.call(deadline, move |driver| {
+            execute(driver, &owned, fetch, deadline, read_only)
+        })
+    }
+
+    /// The plan Oracle would use for `sql`, as `DBMS_XPLAN` prints it.
+    /// `EXPLAIN PLAN` never runs the statement; it files the plan in the
+    /// session's PLAN_TABLE, which a read-only transaction refuses, so that
+    /// transaction ends first and begins again after, and the plan's rows
+    /// are rolled back.
+    pub fn explain(&mut self, sql: &str, deadline: Instant) -> Result<Vec<String>> {
+        let (owned, read_only) = (sql.to_owned(), self.read_only);
+        self.call(deadline, move |driver| {
+            budget(driver, deadline)?;
+            driver.rollback().map_err(|why| anyhow!(complaint(&why)))?;
+            let planned = plan(driver, &owned, deadline);
+            budget(driver, deadline)?;
+            driver.rollback().map_err(|why| anyhow!(complaint(&why)))?;
+            if read_only {
+                budget(driver, deadline)?;
+                read_only_transaction(driver)?;
             }
-            // DPI-1067 from the call timeout (its timer can fire a little
-            // early), or the ORA-01013 a break ends a call with.
-            Ok(Err(error))
-                if Instant::now() >= deadline || error.to_string().contains("DPI-1067") =>
-            {
-                Err(db::timed_out())
-            }
-            Ok(ran) => ran,
+            planned
+        })
+    }
+
+    /// This session's id as `sql session cancel` takes it.
+    pub fn id(&self) -> Option<String> {
+        self.ident.as_ref().map(|(sid, serial)| match serial {
+            Some(serial) => format!("{sid},{serial}"),
+            None => sid.clone(),
+        })
+    }
+
+    /// `work` on the connection by `deadline`: exit 124 that says it was
+    /// cancelled only when the server confirmed it, and that it may still
+    /// be running, as which session, when the server never let go.
+    fn call<T: Send + 'static>(
+        &self,
+        deadline: Instant,
+        work: impl FnOnce(&Driver) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        match cancel::call(&self.driver, &self.busy, deadline, work) {
+            Ended::Running => Err(db::not_cancelled(&self.conn, self.id().as_deref())),
+            Ended::Done(Err(error)) if cancel::confirmed(&error) => Err(db::timed_out()),
+            Ended::Done(ran) => ran,
         }
     }
 }
 
-/// Breaks the call running on `driver`, if one is, and waits at most
-/// [`BREAK_WAIT`] for it to end.
-// ponytail: a server that cannot hear a break while it waits (DISABLE_OOB
-// in its sqlnet.ora, or a network that drops TCP urgent data) sits out a
-// lock wait or a PL/SQL sleep after the process is gone; what it does next
-// fails on the closed socket and is rolled back, but a COMMIT later in the
-// same PL/SQL block is not. `alter system cancel sql` from a second session
-// would stop it, for a login with ALTER SYSTEM.
-fn interrupt(driver: &Driver, busy: &Mutex<()>) {
-    if busy.try_lock().is_ok() {
-        return;
-    }
-    let _ = driver.break_execution();
-    let until = Instant::now() + BREAK_WAIT;
-    while Instant::now() < until && busy.try_lock().is_err() {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// Exit 124 past the deadline; before it, the call timeout set to what is
-/// left, so the client breaks the next round trip there.
-fn budget(driver: &Driver, deadline: Instant) -> Result<()> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(db::timed_out());
-    }
-    // Whole milliseconds, rounded up, so it never fires before the deadline.
-    let millis = Duration::from_millis(u64::try_from(left.as_millis()).unwrap_or(u64::MAX) + 1);
+/// `explain plan` for `sql`, then its rows from `DBMS_XPLAN`.
+fn plan(driver: &Driver, sql: &str, deadline: Instant) -> Result<Vec<String>> {
+    let statement = format!("explain plan set statement_id = '{PLAN_ID}' for {sql}");
+    budget(driver, deadline)?;
     driver
-        .set_call_timeout(Some(millis))
-        .map_err(|why| anyhow!(complaint(&why)))
-}
-
-/// ODPI-C loads the client once per process, so the first connection
-/// decides where from, and every later one lives with that, failure too.
-pub fn init(dir: Option<&Path>) -> Result<()> {
-    static CLIENT: OnceLock<Result<(), String>> = OnceLock::new();
-    CLIENT.get_or_init(|| load(dir)).clone().map_err(|message| {
-        Failure::setup(message)
-            .hint(
-                "set [sql] oracle_client_dir or AGENT_CLI_SQL_ORACLE_CLIENT_DIR to the \
-                     Instant Client directory (on Linux it also needs libaio); \
-                     `agent-cli config example sql` says more",
-            )
-            .into()
-    })
-}
-
-fn load(dir: Option<&Path>) -> Result<(), String> {
-    let mut params = InitParams::new();
-    let looked = dir.map_or_else(String::new, |dir| format!(" in {}", dir.display()));
-    let no_client = |why: oracle::Error| {
-        // ODPI-C's own text names a documentation URL; the quoted part is
-        // the loader's reason (a missing libaio, say), which is worth keeping.
-        let text = why.to_string();
-        let reason = text
-            .split('"')
-            .nth(1)
-            .map_or_else(String::new, |reason| format!(" ({reason})"));
-        format!("Oracle client library not found{looked}{reason}")
-    };
-    if let Some(dir) = dir {
-        params.oracle_client_lib_dir(dir).map_err(no_client)?;
-    }
-    params.init().map_err(no_client)?;
-    Ok(())
+        .execute(&statement, &[])
+        .map_err(|why| failure(&why, &statement))?;
+    budget(driver, deadline)?;
+    driver
+        .query_as::<Option<String>>(
+            "select plan_table_output from table(dbms_xplan.display(null, :1, 'TYPICAL'))",
+            &[&PLAN_ID],
+        )
+        .map_err(|why| anyhow!(complaint(&why)))?
+        .map(|line| {
+            line.map(Option::unwrap_or_default)
+                .map_err(|why| anyhow!(complaint(&why)))
+        })
+        .collect()
 }
 
 /// Begins the transaction a read-only connection's statements run in. It
@@ -279,11 +254,13 @@ fn execute(
         });
         for row in rows {
             let row = row.map_err(fail)?;
+            // Each LOB read is a round trip of its own.
+            let refresh = || budget(driver, deadline);
             let more = ran.keep(fetch, || {
                 row.column_info()
                     .iter()
                     .zip(row.sql_values())
-                    .map(|(info, value)| cell(info.oracle_type(), value))
+                    .map(|(info, value)| cell(info.oracle_type(), value, &refresh))
                     .collect()
             })?;
             if !more {
@@ -297,7 +274,7 @@ fn execute(
         // A stored program that does not compile is still created, INVALID,
         // with a warning; that is not success to anyone who asked for it.
         if driver.last_warning().is_some()
-            && let Some(error) = compile_error(driver, sql)
+            && let Some(error) = compile_error(driver, sql, deadline)
         {
             return Err(error);
         }
@@ -318,6 +295,7 @@ fn execute(
         driver.commit().map_err(fail)?;
         // A catalog read the classifier counts as a write still commits.
         if read_only {
+            budget(driver, deadline)?;
             read_only_transaction(driver)?;
         }
     }
@@ -373,8 +351,9 @@ fn code_start(sql: &str) -> &str {
 
 /// The first error `ALL_ERRORS` holds for the program `sql` just created,
 /// on the line of `sql` it is on.
-fn compile_error(driver: &Driver, sql: &str) -> Option<anyhow::Error> {
+fn compile_error(driver: &Driver, sql: &str, deadline: Instant) -> Option<anyhow::Error> {
     let (kind, at, word) = created(sql)?;
+    budget(driver, deadline).ok()?;
     // `bench.p(a number)`, `"Bench"."P"`: unquoted parts fold to upper case.
     let name = word.split('(').next().unwrap_or(word);
     let mut parts = name.split('.').map(|part| match part.strip_prefix('"') {

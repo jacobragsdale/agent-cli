@@ -18,6 +18,7 @@ struct Shop {
 #[derive(Deserialize)]
 struct Store {
     name: String,
+    policy: Option<agent_cli_core::Policy>,
     read_only: Option<bool>,
 }
 
@@ -34,7 +35,8 @@ struct OrderArgs {
 fn store(ctx: &Ctx, wanted: Option<&str>) -> Result<String> {
     let shop: Shop = ctx.section("shop")?;
     let store = agent_cli_core::pick("store", "--store", wanted, &shop.store, |s| &s.name)?;
-    ctx.enter_scope("shop store", &store.name, store.read_only);
+    let policy = agent_cli_core::Policy::entry(&store.name, store.policy, store.read_only)?;
+    ctx.enter_scope("shop store", &store.name, policy);
     Ok(store.name.clone())
 }
 
@@ -248,6 +250,136 @@ fn a_reveal_is_a_read_and_no_variable_lifts_read_only() {
         refused
             .stderr
             .contains("AGENT_CLI_SHOP_READ_ONLY cannot set read_only"),
+        "{}",
+        refused.stderr
+    );
+}
+
+const CONFIRMED: &str = "[shop]\npolicy = \"read_only\"\n\n[[shop.store]]\nname = \"prod\"\npolicy = \"confirm\"\n\n[[shop.store]]\nname = \"dev\"\npolicy = \"allow\"\n";
+
+#[test]
+fn a_confirm_scope_prints_the_plan_and_exits_2_until_a_person_agrees_with_confirm_prod() {
+    let transport = FakeTransport::default();
+    let setup = Setup::fake(transport.clone()).with_config(CONFIRMED);
+    let stopped = run(
+        DOMAINS,
+        &["shop", "order", "update", "7", "--store", "prod", "--yes"],
+        setup,
+    );
+    assert_eq!(stopped.code, 2, "{stopped:?}");
+    assert_eq!(stopped.json()["would"][0]["method"], "PUT");
+    assert_eq!(stopped.json()["dry_run"], false);
+    assert!(
+        stopped.stderr.contains(
+            "shop store prod is policy = \"confirm\" in the config: prod scope requires human confirmation; ask the user, then re-run with --confirm-prod"
+        ),
+        "{}",
+        stopped.stderr
+    );
+    assert!(
+        stopped
+            .stderr
+            .contains("hint: agent-cli shop order update 7 --store prod --yes --confirm-prod"),
+        "{}",
+        stopped.stderr
+    );
+    assert!(transport.sent().is_empty());
+
+    let planned = run(
+        DOMAINS,
+        &[
+            "shop",
+            "order",
+            "update",
+            "7",
+            "--store",
+            "prod",
+            "--dry-run",
+        ],
+        Setup::fake(FakeTransport::default()).with_config(CONFIRMED),
+    );
+    assert_eq!(planned.code, 0, "{planned:?}");
+    assert!(
+        planned.stderr.contains("[this change needs a person's yes"),
+        "{}",
+        planned.stderr
+    );
+
+    let open = FakeTransport::answering([Answer::ok("{}")]);
+    let agreed = run(
+        DOMAINS,
+        &[
+            "shop",
+            "order",
+            "update",
+            "7",
+            "--store",
+            "prod",
+            "--confirm-prod",
+        ],
+        Setup::fake(open.clone()).with_config(CONFIRMED),
+    );
+    assert_eq!(agreed.code, 0, "{agreed:?}");
+    assert_eq!(open.sent().len(), 1);
+
+    let open = FakeTransport::answering([Answer::ok("{}")]);
+    let allowed = run(
+        DOMAINS,
+        &["shop", "order", "update", "7", "--store", "dev"],
+        Setup::fake(open.clone()).with_config(CONFIRMED),
+    );
+    assert_eq!(allowed.code, 0, "{allowed:?}");
+    assert_eq!(open.sent().len(), 1);
+}
+
+#[test]
+fn a_read_only_policy_refuses_even_with_yes_and_confirm_prod_and_no_variable_sets_a_policy() {
+    let transport = FakeTransport::default();
+    let own = "[shop]\npolicy = \"read_only\"\n\n[[shop.store]]\nname = \"prod\"\n";
+    let refused = run(
+        DOMAINS,
+        &["shop", "order", "update", "7", "--yes", "--confirm-prod"],
+        Setup::fake(transport.clone()).with_config(own),
+    );
+    assert_eq!(refused.code, 2, "{refused:?}");
+    assert!(
+        refused
+            .stderr
+            .contains("shop store prod is read-only in the config ([shop] read_only)"),
+        "{}",
+        refused.stderr
+    );
+    assert!(transport.sent().is_empty());
+
+    let mut setup = Setup::fake(FakeTransport::default());
+    setup.config = Config::parse(
+        "config.toml",
+        Some(CONFIRMED),
+        vec![("AGENT_CLI_SHOP_POLICY".into(), "allow".into())],
+    );
+    let refused = run(
+        DOMAINS,
+        &["shop", "order", "update", "7", "--store", "dev"],
+        setup,
+    );
+    assert_eq!(refused.code, 3, "{refused:?}");
+    assert!(
+        refused
+            .stderr
+            .contains("AGENT_CLI_SHOP_POLICY cannot set read_only or policy"),
+        "{}",
+        refused.stderr
+    );
+
+    let clash = "[[shop.store]]\nname = \"prod\"\npolicy = \"confirm\"\nread_only = true\n";
+    let refused = run(
+        DOMAINS,
+        &["shop", "order", "update", "7"],
+        Setup::fake(FakeTransport::default()).with_config(clash),
+    );
+    assert_eq!(refused.code, 3, "{refused:?}");
+    assert!(
+        refused.stderr.contains("which disagree"),
         "{}",
         refused.stderr
     );
@@ -471,6 +603,43 @@ fn config_pull_reads_every_kv_key_and_keeps_them_without_printing_one() {
     assert_eq!(
         shown["sections"]["shop"]["token_kv"],
         "kv-contoso-team/shop-token"
+    );
+}
+
+#[test]
+fn config_pull_on_a_config_that_cannot_be_read_keeps_every_value_and_exits_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets.toml");
+    std::fs::write(&secrets, "\"kv-contoso-team/shop-prod\" = \"pw-prod-1\"\n").unwrap();
+    let transport = FakeTransport::default();
+    let setup = Setup::fake(transport.clone())
+        .with_config("[shop\nbroken")
+        .with_secrets(&secrets);
+    let pulled = run(DOMAINS, &["config", "pull"], setup);
+    assert_eq!(pulled.code, 3, "{pulled:?}");
+    assert!(transport.sent().is_empty());
+    assert!(
+        std::fs::read_to_string(&secrets)
+            .unwrap()
+            .contains("pw-prod-1")
+    );
+}
+
+#[test]
+fn a_failed_pull_keeps_the_value_of_a_vault_written_in_capitals() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = dir.path().join("secrets.toml");
+    std::fs::write(&secrets, "\"kv-contoso-team/shop-prod\" = \"pw-prod-1\"\n").unwrap();
+    let config = "[[shop.store]]\nname = \"prod\"\npassword_kv = \"KV-Contoso-Team/shop-prod\"\n";
+    let setup = Setup::fake(FakeTransport::answering([Answer::status(403, "{}")]))
+        .with_config(config)
+        .with_secrets(&secrets);
+    let pulled = run(DOMAINS, &["config", "pull"], setup);
+    assert_eq!(pulled.code, 1, "{pulled:?}");
+    assert!(
+        std::fs::read_to_string(&secrets)
+            .unwrap()
+            .contains("pw-prod-1")
     );
 }
 

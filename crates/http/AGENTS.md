@@ -7,9 +7,11 @@ printed, bodies are bounded and masked, sign-in comes from the environment
 and stays on its origin, writes are guarded, the proxy is core's.
 
 ## Config
-None. `[http] read_only = true` refuses every write. The proxy is `[core]`'s
-(`proxy`, `no_proxy`, `proxy_user`); sign-in is per call: `--bearer-env`,
-`--az`, `--basic USER:VAR`, `--header-env`.
+None. `[http] policy` guards every write; `--reads` skips `--dry-run`
+only under `allow`. The proxy is `[core]`'s (`proxy`, `no_proxy`,
+`proxy_user`); sign-in is per call: `--bearer-env`, `--az` (an Azure
+audience's token only to its hosts: `pin.rs`), `--basic USER:VAR`,
+`--header-env`.
 
 ## Ids
 A request is its URL. A spec is the URL it was found at, or a file's path.

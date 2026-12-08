@@ -101,4 +101,37 @@ mod tests {
             outcome.stderr
         );
     }
+
+    #[test]
+    fn a_confirm_scope_prints_the_scale_and_waits_for_confirm_prod() {
+        let config = crate::testing::SCOPES.replace(
+            "namespaces = [\"dev\", \"qa\", \"uat\"]",
+            "namespaces = [\"dev\", \"qa\", \"uat\"]\npolicy = \"confirm\"",
+        );
+        let outcome = crate::testing::k8s_with(
+            &[
+                "k8s",
+                "deployment",
+                "scale",
+                "qa/dev/orders-api",
+                "--replicas",
+                "3",
+                "--yes",
+            ],
+            &config,
+        );
+        assert_eq!(outcome.code, 2, "{outcome:?}");
+        assert!(
+            outcome.stdout.contains("--replicas=3"),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("k8s scope qa is policy = \"confirm\""),
+            "{}",
+            outcome.stderr
+        );
+    }
 }

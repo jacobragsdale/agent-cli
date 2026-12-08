@@ -94,9 +94,11 @@ Every HTTP request, child process and SQL batch goes through `ctx.read` or
 change and a destructive command without `--yes` is refused with the exact
 command to re-run. A handler cannot forget a check it never makes, and every
 write command's tests prove that nothing that writes reaches the transport
-under `--dry-run`. `read_only` in the config is the same door refusing: a
-team marks its prod entries in the shared file, and `write` refuses a change
-there before anything is sent. It is a guard against a slip, not against an
+under `--dry-run`. A `policy` in the config is the same door: a team marks
+its prod entries in the shared file, and `write` refuses a change there
+before anything is sent (`read_only`), or prints its plan and stops until a
+person agrees and the agent adds `--confirm-prod` (`confirm`), since `--yes`
+is a flag an agent passes by itself. It is a guard against a slip, not against an
 agent set on writing, so it is lifted only where a person decides (their own
 `config.toml`), never by a flag or an `AGENT_CLI_*` variable, which are what
 an agent sets in passing; a credential that can only read is still the guard

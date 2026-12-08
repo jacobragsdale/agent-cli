@@ -13,6 +13,7 @@
 //! rolled back, and the error says so rather than claim a commit.
 
 pub(crate) mod bench;
+pub(crate) mod explain;
 pub(crate) mod run;
 
 use std::path::Path;

@@ -10,7 +10,7 @@ Managed Redis and self-hosted Redis (Valkey too), over RESP2 on a
 else 6379), `tls` (default true on those hosts), `trust_cert`, `db`,
 `auth` (`az`: a token for `AZURE_REDIS`, sent only to those hosts, signed in
 as the token's `oid` unless `user` names one), `user` (an ACL user),
-`read_only` (`on` enters it as the scope). Credential: `password`,
+`policy` (`on` enters it as the scope). Credential: `password`,
 `password_env`, `password_cmd` or `password_kv` (reread on WRONGPASS),
 resolved when a connection opens.
 

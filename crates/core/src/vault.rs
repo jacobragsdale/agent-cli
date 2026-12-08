@@ -1,5 +1,6 @@
 //! `KEY_kv = "VAULT/SECRET"`: a shared login kept in Key Vault, read with
-//! the person's own `az` login and kept in `secrets.toml` beside the config.
+//! the person's own `az` login and kept in `secrets.toml` in agent-cli's
+//! state directory (never beside a config, which may sit in a checkout).
 //!
 //! A team rotates one password in one vault instead of asking everyone to
 //! edit their file. Reading Key Vault costs an `az` token and a request, so
@@ -132,10 +133,9 @@ pub(crate) fn name_secrets(table: &mut Table) -> Result<(), Problem> {
         .map(str::trim)
         .filter(|vault| !vault.is_empty())
         .map(str::to_owned);
+    // [core] too: its proxy_password_kv = true is agentcli-core-proxy-password.
     for (section, value) in table.iter_mut() {
-        if section != "core" {
-            walk(value, &mut vec![section.clone()], vault.as_deref())?;
-        }
+        walk(value, &mut vec![section.clone()], vault.as_deref())?;
     }
     Ok(())
 }
@@ -208,7 +208,11 @@ pub(crate) fn load(path: &Path) -> Table {
 
 /// Replaces `secrets.toml` whole: a 0600 temporary file renamed over it.
 pub(crate) fn store(path: &Path, table: &Table) -> Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    // A bare file name has the empty path as its parent.
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let text = format!(
@@ -224,6 +228,9 @@ pub(crate) fn store(path: &Path, table: &Table) -> Result<()> {
 /// `secrets.toml` rewritten with them; a key that fails keeps its old
 /// value, and one no longer in the config is dropped. Exit 1 when any fails.
 pub(crate) fn pull(ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write, tty: bool) -> Result<Exit> {
+    // A config that cannot be read names no keys, and rewriting the kept
+    // values from none would drop them all.
+    ctx.config().table()?;
     let keys = kv_keys(ctx.config());
     let old = ctx.secrets.as_deref().map(load).unwrap_or_default();
     let mut kept = Table::new();
@@ -235,6 +242,9 @@ pub(crate) fn pull(ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write, tty: boo
             format!("{at}.{key}")
         };
         let base = key.strip_suffix("_kv").unwrap_or(&key);
+        // Kept under the vault's name as parse folds it (lower case).
+        let reference = parse(base, &reference)
+            .map_or_else(|_| reference.trim().to_owned(), |(v, s)| format!("{v}/{s}"));
         let mut row = json!({"section": section, "key": place, "kv": reference});
         let read = parse(base, &reference)
             .map_err(|why| anyhow::Error::new(Failure::setup(why)))

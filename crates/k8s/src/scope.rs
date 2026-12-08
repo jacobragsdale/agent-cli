@@ -1,7 +1,7 @@
 //! `[[k8s.scope]]`: the clusters and namespaces commands may reach, and
 //! whether each is read-only.
 
-use agent_cli_core::{Config, Failure};
+use agent_cli_core::{Config, Failure, Policy};
 use anyhow::Result;
 use serde::{Deserialize, Deserializer};
 
@@ -28,12 +28,24 @@ pub(crate) struct Scope {
     context: Option<String>,
     #[serde(default, deserialize_with = "one_or_many")]
     pub(crate) namespaces: Vec<String>,
-    /// Refuses every change in this scope; overrides `[k8s] read_only`.
+    /// What a change here meets; overrides `[k8s]`'s.
     #[serde(default)]
-    pub(crate) read_only: Option<bool>,
+    policy: Option<Policy>,
+    /// The older spelling of `policy = "read_only"`.
+    #[serde(default)]
+    read_only: Option<bool>,
 }
 
 impl Scope {
+    /// The scope's own policy; keys that disagree are exit 3.
+    pub(crate) fn policy(&self) -> Result<Option<Policy>, Failure> {
+        Policy::entry(
+            &format!("[[k8s.scope]] {:?}", self.name),
+            self.policy,
+            self.read_only,
+        )
+    }
+
     pub(crate) fn context(&self) -> &str {
         self.context.as_deref().unwrap_or(&self.name)
     }

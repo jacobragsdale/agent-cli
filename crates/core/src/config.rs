@@ -16,6 +16,7 @@ use crate::ctx::Ctx;
 use crate::error::{Exit, Failure};
 use crate::layers::{Included, Problem, layered};
 use crate::output;
+use crate::policy::Policy;
 use crate::secret::{redact, sensitive_key};
 
 /// `config.example.toml`, built in: an installed binary has no checkout to
@@ -34,7 +35,7 @@ const BUILTIN: Option<&str> = Some(include_str!(env!(
 const BUILTIN: Option<&str> = None;
 
 /// Domains whose keys live in another domain's section, in the example and
-/// for `read_only`.
+/// for `policy`.
 pub(crate) const EXAMPLE_ALIASES: &[(&str, &str)] = &[
     ("kv", "azure"),
     ("acr", "azure"),
@@ -195,7 +196,7 @@ impl Config {
                 continue;
             };
             let key = key.to_ascii_lowercase();
-            if key == "read_only" {
+            if key == "read_only" || key == "policy" {
                 return Err(read_only_variable(variable));
             }
             let value = override_value(section.get(&key), raw).ok_or_else(|| {
@@ -209,10 +210,28 @@ impl Config {
             if !section.contains_key(&key) {
                 guessed.push((key.clone(), raw));
             }
+            // A credential set by a variable replaces the file's source of
+            // it, so AGENT_CLI_ADO_PAT works beside a team's pat_kv.
+            let stem = ["_env", "_cmd", "_kv"]
+                .iter()
+                .find_map(|suffix| key.strip_suffix(suffix))
+                .unwrap_or(&key)
+                .to_owned();
+            for sibling in [
+                stem.clone(),
+                format!("{stem}_env"),
+                format!("{stem}_cmd"),
+                format!("{stem}_kv"),
+            ] {
+                if sibling != key {
+                    section.remove(&sibling);
+                }
+            }
             section.insert(key, value);
         }
         if strip {
             section.remove("read_only");
+            section.remove("policy");
         }
         let typed = Value::Table(section.clone()).try_into();
         let answer = match typed {
@@ -239,7 +258,7 @@ impl Config {
 impl Config {
     /// The merged file; a file that cannot be read or parsed (or a missing
     /// include) stops every section, not one.
-    fn table(&self) -> Result<&Table> {
+    pub(crate) fn table(&self) -> Result<&Table> {
         let path = self.path.display();
         self.table.as_ref().map_err(|problem| {
             let hint = problem.hint.clone().unwrap_or_else(|| format!(
@@ -249,37 +268,61 @@ impl Config {
         })
     }
 
-    /// `read_only` at the top of `[name]`: `None` when it is not set. No
-    /// variable may set it either way, since a variable is what an agent can
-    /// set; a person lifts it in their own file.
-    pub(crate) fn read_only(&self, name: &str) -> Result<Option<bool>> {
+    /// The policy at the top of `[name]`, from `policy` or the older
+    /// `read_only`: `None` when neither is set. No variable may set either,
+    /// since a variable is what an agent can set; a person changes it in
+    /// their own file.
+    pub(crate) fn policy(&self, name: &str) -> Result<Option<Policy>> {
         let prefix = env_prefix(name);
-        if let Some((variable, _)) = self
-            .env
-            .iter()
-            .find(|(variable, _)| variable.strip_prefix(&prefix) == Some("READ_ONLY"))
-        {
+        if let Some((variable, _)) = self.env.iter().find(|(variable, _)| {
+            matches!(variable.strip_prefix(&prefix), Some("READ_ONLY" | "POLICY"))
+        }) {
             return Err(read_only_variable(variable));
         }
-        match self
-            .table()?
-            .get(name)
-            .and_then(|section| section.get("read_only"))
-        {
-            None => Ok(None),
-            Some(Value::Boolean(flag)) => Ok(Some(*flag)),
-            Some(_) => Err(Failure::setup(format!(
-                "[{name}] read_only in {} is not true or false",
-                self.path.display()
-            ))
-            .into()),
-        }
+        let path = self.path.display();
+        let section = self.table()?.get(name);
+        let read_only = match section.and_then(|section| section.get("read_only")) {
+            None => None,
+            Some(Value::Boolean(flag)) => Some(*flag),
+            Some(_) => {
+                return Err(Failure::setup(format!(
+                    "[{name}] read_only in {path} is not true or false"
+                ))
+                .into());
+            }
+        };
+        let policy = match section.and_then(|section| section.get("policy")) {
+            None => None,
+            Some(value) => Some(value.as_str().and_then(Policy::parse).ok_or_else(|| {
+                Failure::setup(format!(
+                    "[{name}] policy in {path} is not \"allow\", \"confirm\" or \"read_only\""
+                ))
+            })?),
+        };
+        Ok(Policy::entry(
+            &format!("[{name}] in {path}"),
+            policy,
+            read_only,
+        )?)
     }
 
-    /// A string key of `[core]`, such as `releases`.
+    /// A string key of `[core]`, such as `releases`, with its
+    /// `AGENT_CLI_CORE_<KEY>` variable applied as every section's is (so
+    /// `AGENT_CLI_CORE_PROXY` picks the proxy for one call).
     pub(crate) fn core(&self, key: &str) -> Option<String> {
-        let table = self.table.as_ref().ok()?;
-        let value = table.get("core")?.get(key)?.as_str()?.trim();
+        let variable = format!("{}{}", env_prefix("core"), key.to_ascii_uppercase());
+        let set = self.env.iter().find(|(name, _)| *name == variable);
+        let value = match set {
+            Some((_, value)) => value.trim(),
+            None => self
+                .table
+                .as_ref()
+                .ok()?
+                .get("core")?
+                .get(key)?
+                .as_str()?
+                .trim(),
+        };
         (!value.is_empty()).then(|| value.to_owned())
     }
 
@@ -290,8 +333,8 @@ impl Config {
 }
 
 fn read_only_variable(variable: &str) -> anyhow::Error {
-    Failure::setup(format!("{variable} cannot set read_only"))
-        .hint("unset it; only read_only = false on the entry in your own config.toml lifts it (`agent-cli config` shows where it is set)")
+    Failure::setup(format!("{variable} cannot set read_only or policy"))
+        .hint("unset it; only policy (or read_only) on the entry in your own config.toml changes it (`agent-cli config` shows where it is set)")
         .into()
 }
 
@@ -471,38 +514,6 @@ pub(crate) fn builtin(
     Ok(Exit::Ok)
 }
 
-/// The configured item `wanted` names, or the only one when nothing is
-/// named: the one rule for every scope flag (`--cluster`, `--conn`, an
-/// instance or site). An unknown name, or a choice left open among several,
-/// is exit 2 listing what is configured; nothing configured is exit 3.
-pub fn pick<'a, T>(
-    noun: &str,
-    flag: &str,
-    wanted: Option<&str>,
-    items: &'a [T],
-    name: impl Fn(&T) -> &str,
-) -> Result<&'a T, Failure> {
-    let names = || items.iter().map(&name).collect::<Vec<_>>().join(", ");
-    match (wanted, items) {
-        (_, []) => Err(Failure::setup(format!("no {noun} is configured"))
-            .hint("`agent-cli config example DOMAIN` prints the block to add; `agent-cli doctor` checks it")),
-        (Some(wanted), _) => items
-            .iter()
-            .find(|item| name(item) == wanted)
-            .ok_or_else(|| {
-                Failure::usage(format!(
-                    "no {noun} {wanted:?}; {flag} takes one of: {}",
-                    names()
-                ))
-            }),
-        (None, [only]) => Ok(only),
-        (None, _) => Err(Failure::usage(format!(
-            "more than one {noun} is configured; name one with {flag}: {}",
-            names()
-        ))),
-    }
-}
-
 fn env_prefix(section: &str) -> String {
     format!(
         "AGENT_CLI_{}_",
@@ -593,40 +604,19 @@ mod tests {
     }
 
     #[test]
-    fn a_scope_defaults_to_the_only_one_and_otherwise_names_the_choices() {
-        let one = ["prod"];
-        let two = ["dev", "prod"];
-        fn name<'a>(item: &'a &str) -> &'a str {
-            item
-        }
-        assert_eq!(
-            pick("scope", "--cluster", None, &one, name).unwrap(),
-            &"prod"
+    fn a_variable_holding_a_credential_replaces_the_files_source_of_it() {
+        let config = Config::parse(
+            "config.toml",
+            Some("[ado]\norg = \"contoso\"\npat_kv = \"kv-contoso-dev/agentcli-ado-pat\"\n"),
+            vec![("AGENT_CLI_ADO_PAT_ENV".into(), "MY_PAT".into())],
         );
+        let section: Table = config.section("ado").unwrap();
         assert_eq!(
-            pick("scope", "--cluster", Some("dev"), &two, name).unwrap(),
-            &"dev"
+            section.get("pat_env").and_then(Value::as_str),
+            Some("MY_PAT")
         );
-        let open = pick("scope", "--cluster", None, &two, name).unwrap_err();
-        assert_eq!(
-            (open.exit, open.message.as_str()),
-            (
-                Exit::Usage,
-                "more than one scope is configured; name one with --cluster: dev, prod"
-            )
-        );
-        let unknown = pick("scope", "--cluster", Some("qa"), &two, name).unwrap_err();
-        assert_eq!(
-            unknown.message,
-            "no scope \"qa\"; --cluster takes one of: dev, prod"
-        );
-        let none: [&str; 0] = [];
-        assert_eq!(
-            pick("scope", "--cluster", None, &none, name)
-                .unwrap_err()
-                .exit,
-            Exit::Setup
-        );
+        assert!(section.get("pat_kv").is_none(), "{section:?}");
+        assert_eq!(section.get("org").and_then(Value::as_str), Some("contoso"));
     }
 
     #[test]

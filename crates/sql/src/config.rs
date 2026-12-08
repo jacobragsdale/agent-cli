@@ -4,6 +4,7 @@
 //! ```toml
 //! [sql]
 //! oracle_client_dir = "~/.local/opt/oracle/instantclient_23_26"  # optional
+//! disable_oob = true     # oracle: breaks in band, for every connection
 //!
 //! [[sql.connection]]
 //! name = "local-mssql"   # unique; what --conn takes
@@ -17,6 +18,16 @@
 //! read_only = true       # refuse every change here; overrides [sql] read_only
 //! trust_cert = true      # mssql and postgres, default false
 //! encrypt = true         # mssql and postgres, default true: TLS required
+//!
+//! [[sql.connection]]
+//! name = "ledger"
+//! kind = "oracle"
+//! host = "ora.contoso.example"
+//! service = "LEDGER"     # or sid = "LEDGER1" for an instance with no service
+//! user = "app"
+//! password_env = "LEDGER_PASSWORD"
+//! disable_oob = true     # a VPN or firewall drops TCP urgent data, so a
+//!                        # break (a cancel) is sent in band; overrides [sql]
 //!
 //! [[sql.connection]]     # Synapse serverless, Azure SQL: Entra ID sign-in
 //! name = "synapse"
@@ -40,7 +51,7 @@
 
 use std::path::PathBuf;
 
-use agent_cli_core::{Config, Credential, Ctx, Failure, Secret, pick};
+use agent_cli_core::{Config, Credential, Ctx, Failure, Policy, Secret, pick};
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -81,16 +92,19 @@ pub struct Connection {
     pub port: u16,
     /// Always set for mssql and postgres, never for oracle.
     pub database: Option<String>,
-    /// Always set for oracle, never for the others.
+    /// One of `service` and `sid` is set for oracle, never for the others.
     pub service: Option<String>,
+    pub sid: Option<String>,
+    /// Oracle: breaks travel in band, for networks that drop TCP urgent data.
+    pub disable_oob: bool,
     /// Empty for mssql's `auth = "az"`; Postgres names the Entra principal.
     pub user: String,
     /// `password`, `password_env`, `password_cmd` or `password_kv`: core's
     /// [`Credential`].
     pub password: Option<Credential>,
-    /// The entry's own `read_only`; `None` leaves it to `[sql] read_only`,
-    /// which core reads.
-    pub read_only: Option<bool>,
+    /// The entry's own `policy` (or `read_only`); `None` leaves it to
+    /// `[sql]`'s, which core reads.
+    pub policy: Option<Policy>,
     /// `auth = "az"`: sign in with the az login's Entra ID token.
     pub az: bool,
     /// Any certificate is taken (mssql, postgres).
@@ -115,6 +129,9 @@ pub struct Sql {
 struct Section {
     #[serde(default)]
     oracle_client_dir: Option<String>,
+    /// Every Oracle connection's `disable_oob` unless it says otherwise.
+    #[serde(default)]
+    disable_oob: Option<bool>,
     #[serde(default)]
     connection: Vec<Raw>,
 }
@@ -130,13 +147,17 @@ struct Raw {
     port: Option<u16>,
     database: Option<String>,
     service: Option<String>,
+    sid: Option<String>,
+    disable_oob: Option<bool>,
     user: Option<String>,
     auth: Option<String>,
     password: Option<String>,
     password_env: Option<String>,
     password_cmd: Option<String>,
     password_kv: Option<String>,
-    /// Refuses every change on this connection; overrides `[sql] read_only`.
+    /// What a change here meets; overrides `[sql]`'s.
+    policy: Option<Policy>,
+    /// The older spelling of `policy = "read_only"`.
     read_only: Option<bool>,
     trust_cert: Option<bool>,
     encrypt: Option<bool>,
@@ -159,7 +180,7 @@ impl Sql {
                 return Err(fix(format!("connection {name:?} is named twice")));
             }
             connections.push(
-                raw.check()
+                raw.check(section.disable_oob)
                     .map_err(|why| fix(format!("connection {name:?}: {why}")))?,
             );
         }
@@ -197,7 +218,7 @@ impl Sql {
 }
 
 impl Raw {
-    fn check(self) -> std::result::Result<Connection, String> {
+    fn check(self, disable_oob: Option<bool>) -> std::result::Result<Connection, String> {
         let kind = match self.kind.as_str() {
             "mssql" => Kind::Mssql,
             "oracle" => Kind::Oracle,
@@ -216,7 +237,12 @@ impl Raw {
         }
         // A key the other kind reads would look like it did something.
         let foreign = match kind {
-            Kind::Mssql | Kind::Postgres => [("service", self.service.is_some())].to_vec(),
+            Kind::Mssql | Kind::Postgres => [
+                ("service", self.service.is_some()),
+                ("sid", self.sid.is_some()),
+                ("disable_oob", self.disable_oob.is_some()),
+            ]
+            .to_vec(),
             Kind::Oracle => [
                 ("database", self.database.is_some()),
                 ("trust_cert", self.trust_cert.is_some()),
@@ -231,8 +257,8 @@ impl Raw {
             Kind::Mssql | Kind::Postgres if self.database.is_none() => {
                 return Err(format!("kind {:?} needs a database", kind.as_str()));
             }
-            Kind::Oracle if self.service.is_none() => {
-                return Err("kind \"oracle\" needs a service".to_owned());
+            Kind::Oracle if self.service.is_some() == self.sid.is_some() => {
+                return Err("kind \"oracle\" needs a service or a sid, not both".to_owned());
             }
             _ => {}
         }
@@ -288,9 +314,12 @@ impl Raw {
             port,
             database: self.database,
             service: self.service,
+            sid: self.sid,
+            disable_oob: kind == Kind::Oracle && self.disable_oob.or(disable_oob).unwrap_or(false),
             user,
             password,
-            read_only: self.read_only,
+            policy: Policy::entry("it", self.policy, self.read_only)
+                .map_err(|failure| failure.message)?,
             az,
             trust_cert: self.trust_cert.unwrap_or(false),
             encrypt: self.encrypt.unwrap_or(true),
@@ -299,11 +328,11 @@ impl Raw {
 }
 
 impl Connection {
-    /// Makes this the connection `ctx.write` checks `read_only` against and
+    /// Makes this the connection `ctx.write` checks the policy against and
     /// `ctx.read_only` answers for. A diff picks both sides before reading
     /// either, so each side's read enters its own again.
     pub fn enter(&self, ctx: &Ctx) {
-        ctx.enter_scope("sql connection", &self.name, self.read_only);
+        ctx.enter_scope("sql connection", &self.name, self.policy);
     }
 
     /// What the connection signs in with, resolved now that it is opening:
@@ -508,6 +537,46 @@ trust_cert = true
         );
         let oracle = "[[sql.connection]]\nname = \"o\"\nkind = \"oracle\"\nhost = \"h\"\nservice = \"S\"\nauth = \"az\"\n";
         assert!(failure(oracle).contains("for kinds \"mssql\" and \"postgres\""));
+    }
+
+    #[test]
+    fn an_oracle_connection_names_a_service_or_a_sid_and_may_break_in_band() {
+        let oracle = |extra: &str| {
+            format!(
+                "[[sql.connection]]\nname = \"o\"\nkind = \"oracle\"\nhost = \"h\"\nuser = \"u\"\n{extra}\n"
+            )
+        };
+        let sql = load(&format!(
+            "[sql]\ndisable_oob = true\n{}",
+            oracle("sid = \"ORCL1\"")
+        ))
+        .unwrap();
+        let spec = sql.connection(&ctx(), None).unwrap();
+        assert_eq!(
+            (spec.sid.as_deref(), spec.service.as_deref()),
+            (Some("ORCL1"), None)
+        );
+        assert!(spec.disable_oob, "the section's");
+        let sql = load(&format!(
+            "[sql]\ndisable_oob = true\n{}",
+            oracle("service = \"S\"\ndisable_oob = false")
+        ))
+        .unwrap();
+        assert!(
+            !sql.connection(&ctx(), None).unwrap().disable_oob,
+            "the entry's wins"
+        );
+        assert!(!load(&oracle("service = \"S\"")).unwrap().connections[0].disable_oob);
+        for extra in ["", "service = \"S\"\nsid = \"I\""] {
+            assert!(
+                failure(&oracle(extra)).contains("needs a service or a sid, not both"),
+                "{extra}"
+            );
+        }
+        assert!(
+            failure(&MSSQL.replace("trust_cert = true", "disable_oob = true"))
+                .contains("disable_oob is not a setting of kind \"mssql\"")
+        );
     }
 
     const FLEXIBLE: &str = "[[sql.connection]]\nname = \"events\"\nkind = \"postgres\"\nhost = \"contoso-events.postgres.database.azure.com\"\ndatabase = \"events\"\nauth = \"az\"\n";

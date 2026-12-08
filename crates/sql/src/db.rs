@@ -4,7 +4,7 @@
 //! Both drivers report in [`ResultSet`]s whose cells are already JSON, so the
 //! catalog and the commands above never know which vendor answered.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -147,6 +147,19 @@ impl UnknownObject {
     }
 }
 
+/// What opening a session takes beside its spec and password.
+pub struct Open<'a> {
+    /// `[sql] oracle_client_dir`.
+    pub client_dir: Option<&'a Path>,
+    /// Where the Oracle client reads its `sqlnet.ora` ([`oracle::config_dir`]).
+    pub config_dir: Option<&'a Path>,
+    /// What a DBA sees an Oracle session doing: `sql-query-run`.
+    pub action: &'a str,
+    /// Makes an Oracle or Postgres session read only itself; SQL Server has
+    /// no such thing for a session, so there the login is the guard.
+    pub read_only: bool,
+}
+
 // One per command, so tiberius' kilobyte of config costs nothing.
 #[allow(clippy::large_enum_variant)]
 enum Driver {
@@ -162,38 +175,34 @@ impl Session {
     pub fn sign_in(
         spec: &Connection,
         ctx: &Ctx,
-        client_dir: Option<&Path>,
+        open: &Open<'_>,
         deadline: Instant,
-        read_only: bool,
     ) -> Result<Self> {
         let password = spec.password(ctx)?;
-        match Self::open(spec, &password, client_dir, deadline, read_only) {
+        match Self::open(spec, &password, open, deadline) {
             Err(refused) if refused_login(&refused) => match spec.refreshed(ctx)? {
-                Some(password) => Self::open(spec, &password, client_dir, deadline, read_only),
+                Some(password) => Self::open(spec, &password, open, deadline),
                 None => Err(refused),
             },
             opened => opened,
         }
     }
 
-    /// `read_only` makes an Oracle or Postgres session read only itself; SQL
-    /// Server has no such thing for a session, so there the login is the
-    /// guard.
     pub fn open(
         spec: &Connection,
         password: &agent_cli_core::Secret,
-        client_dir: Option<&Path>,
+        open: &Open<'_>,
         deadline: Instant,
-        read_only: bool,
     ) -> Result<Self> {
         let started = Instant::now();
         let driver = match spec.kind {
             Kind::Mssql => Driver::Mssql(mssql::Session::open(spec, password, deadline)?),
-            Kind::Oracle => Driver::Oracle(oracle::Session::open(
-                spec, password, client_dir, deadline, read_only,
-            )?),
+            Kind::Oracle => Driver::Oracle(oracle::Session::open(spec, password, open, deadline)?),
             Kind::Postgres => Driver::Postgres(postgres::Session::open(
-                spec, password, deadline, read_only,
+                spec,
+                password,
+                deadline,
+                open.read_only,
             )?),
         };
         Ok(Self {
@@ -212,6 +221,32 @@ impl Session {
             Driver::Oracle(session) => session.run(sql, fetch, deadline),
             Driver::Postgres(session) => session.run(sql, fetch, deadline),
         };
+        self.found(ran)
+    }
+
+    /// The plan the server would run `sql` (one statement, or on SQL Server
+    /// one batch) with, as text lines, without running it: Oracle's
+    /// `EXPLAIN PLAN`, SQL Server's `SHOWPLAN_TEXT`, Postgres's `EXPLAIN`
+    /// (never `ANALYZE`, which runs it).
+    pub fn explain(&mut self, sql: &str, deadline: Instant) -> Result<Vec<String>> {
+        let planned = match &mut self.driver {
+            Driver::Oracle(session) => session.explain(sql, deadline),
+            // SHOWPLAN must be alone in its batch; while it is on the server
+            // compiles each statement and runs none. The session ends with
+            // the command, so it is never set off again.
+            Driver::Mssql(session) => session
+                .run("set showplan_text on", Fetch::ALL, deadline)
+                .and_then(|_| session.run(sql, Fetch::ALL, deadline))
+                .map(|ran| lines(&ran)),
+            Driver::Postgres(session) => session
+                .run(&format!("explain {sql}"), Fetch::ALL, deadline)
+                .map(|ran| lines(&ran)),
+        };
+        self.found(planned)
+    }
+
+    /// An unknown table as exit 4 with the search that finds its name.
+    fn found<T>(&self, ran: Result<T>) -> Result<T> {
         ran.map_err(|error| match error.downcast::<UnknownObject>() {
             Ok(unknown) => Failure::not_found(unknown.message)
                 .hint(format!(
@@ -225,12 +260,23 @@ impl Session {
     }
 }
 
+/// Every line of every cell in the first column: a plan's text.
+fn lines(ran: &Ran) -> Vec<String> {
+    ran.sets
+        .iter()
+        .flat_map(|set| &set.rows)
+        .flat_map(|row| text(row, 0).lines().map(str::to_owned).collect::<Vec<_>>())
+        .collect()
+}
+
 /// Work on one connection, as an op: a batch, a bench, a catalog read. The
 /// connection (and any `password_cmd`) opens inside `perform`, so a refusal
 /// or `--dry-run` happens before anything connects.
 pub struct OnConnection<'a, F> {
     pub spec: &'a Connection,
     pub client_dir: Option<&'a Path>,
+    /// The command, as a DBA sees an Oracle session's action: `sql-query-run`.
+    pub action: &'static str,
     pub deadline: Instant,
     /// What `--dry-run` prints.
     pub plan: Value,
@@ -251,13 +297,17 @@ impl<T, F: FnOnce(&mut Session) -> Result<T>> Op for OnConnection<'_, F> {
 
     fn perform(self, ctx: &Ctx) -> Result<T> {
         self.spec.enter(ctx);
-        let mut session = Session::sign_in(
-            self.spec,
-            ctx,
-            self.client_dir,
-            self.deadline,
-            ctx.read_only()?,
-        )?;
+        let config_dir: Option<PathBuf> = match self.spec.kind {
+            Kind::Oracle => oracle::config_dir(ctx, self.client_dir),
+            Kind::Mssql | Kind::Postgres => None,
+        };
+        let open = Open {
+            client_dir: self.client_dir,
+            config_dir: config_dir.as_deref(),
+            action: self.action,
+            read_only: ctx.read_only()?,
+        };
+        let mut session = Session::sign_in(self.spec, ctx, &open, self.deadline)?;
         (self.work)(&mut session)
     }
 }
@@ -289,6 +339,50 @@ pub fn timed_out() -> anyhow::Error {
     )
     .hint("run it again with a larger --timeout, or narrow it (a where clause, --max-rows)")
     .into()
+}
+
+/// Exit 124 for a statement Oracle did not let go of after the deadline
+/// and a second break: it may still be running there, as session `id`
+/// (`SID,SERIAL#`, or the SID alone when `v$session` is not readable).
+pub fn not_cancelled(conn: &str, id: Option<&str>) -> anyhow::Error {
+    let (session, hint) = match id {
+        Some(id) if id.contains(',') => (
+            format!(" as session {id}"),
+            format!(
+                "agent-cli sql session cancel --conn {conn} {id} --yes  (it needs ALTER SYSTEM,                  else a DBA runs it); if breaks never land on this network, set disable_oob =                  true on the connection"
+            ),
+        ),
+        Some(sid) => (
+            format!(" as SID {sid}"),
+            format!(
+                "a DBA cancels SID {sid} (alter system cancel sql 'SID,SERIAL#', the serial# is                  in v$session); if breaks never land on this network, set disable_oob = true                  on the {conn} connection"
+            ),
+        ),
+        None => (
+            String::new(),
+            "if breaks never land on this network, set disable_oob = true on the connection"
+                .to_owned(),
+        ),
+    };
+    Failure::timed_out(format!(
+        "{NOT_CANCELLED}: the server did not confirm the break, so it may still be running          there{session}"
+    ))
+    .hint(hint)
+    .into()
+}
+
+/// How [`not_cancelled`] begins, so a write's timeout keeps what it says.
+const NOT_CANCELLED: &str = "the statement was still running at the --timeout deadline";
+
+/// True when `error` is [`not_cancelled`]: it already says the server may
+/// have done the work, and as which session.
+pub fn is_not_cancelled(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<Failure>().is_some_and(|failure| {
+            failure.message.starts_with(NOT_CANCELLED)
+                && failure.message.contains("did not confirm")
+        })
+    })
 }
 
 /// Exit 124 for a write still running at the deadline. The cancel can come

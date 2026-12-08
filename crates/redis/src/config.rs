@@ -21,7 +21,7 @@
 //! Everything but the credential is checked when a redis command reads the
 //! section; the credential is resolved only when a connection opens.
 
-use agent_cli_core::{Config, Credential, Ctx, Failure, Secret, host_under, pick};
+use agent_cli_core::{Config, Credential, Ctx, Failure, Policy, Secret, host_under, pick};
 use anyhow::Result;
 use serde::Deserialize;
 
@@ -49,8 +49,8 @@ pub struct Instance {
     /// An ACL user, or with `az` the Entra object id (else the token's).
     pub user: Option<String>,
     pub password: Option<Credential>,
-    /// The instance's own `read_only`, over `[redis] read_only` (core's).
-    pub read_only: Option<bool>,
+    /// The instance's own policy, over `[redis]`'s (core's).
+    pub policy: Option<Policy>,
 }
 
 #[derive(Debug, Default)]
@@ -80,7 +80,9 @@ struct Raw {
     password_env: Option<String>,
     password_cmd: Option<String>,
     password_kv: Option<String>,
-    /// Overrides `[redis] read_only` for this instance.
+    /// Overrides `[redis]`'s policy for this instance.
+    policy: Option<Policy>,
+    /// The older spelling of `policy = "read_only"`.
     read_only: Option<bool>,
 }
 
@@ -247,7 +249,8 @@ impl Raw {
             az,
             user: self.user.filter(|user| !user.trim().is_empty()),
             password,
-            read_only: self.read_only,
+            policy: Policy::entry("it", self.policy, self.read_only)
+                .map_err(|failure| failure.message)?,
         })
     }
 }

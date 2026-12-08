@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use agent_cli_core::{Ctx, Failure, Method, command};
+use agent_cli_core::{Ctx, Failure, Method, Policy, command};
 use anyhow::Result;
 
 use crate::answer::Answer;
@@ -49,7 +49,21 @@ fn request_run(ctx: &Ctx, args: RequestRunArgs) -> Result<Answer> {
                 Failure::usage("--reads marks a POST; other methods say what they do").into(),
             );
         }
-        method = Method::Query;
+        // --reads lifts --dry-run's stop for a search, which no policy but
+        // allow trusts it to: read_only refuses the POST, confirm asks first.
+        match ctx.policy()? {
+            Policy::Allow => method = Method::Query,
+            Policy::Confirm => ctx.note(
+                "[--reads is not trusted where policy is confirm; the POST waits for --confirm-prod]",
+            ),
+            Policy::ReadOnly => {
+                return Err(Failure::usage(
+                    "--reads sends a POST, and http is read-only in the config; a POST is refused here whatever it does",
+                )
+                .hint("agent-cli config  (shows where read_only is set)")
+                .into());
+            }
+        }
     }
     let (body, content_type) = body(
         ctx,
@@ -208,6 +222,89 @@ mod tests {
         );
         assert_eq!(outcome.code, 0, "{outcome:?}");
         assert_eq!(transport.sent()[0].method.wire(), "POST");
+    }
+
+    const SEARCH: &[&str] = &[
+        "http",
+        "request",
+        "run",
+        "POST",
+        "https://api.contoso.example/orders/search",
+        "--body",
+        "{}",
+        "--reads",
+    ];
+
+    #[test]
+    fn reads_is_refused_where_http_is_read_only_and_waits_for_a_person_under_confirm() {
+        let transport = FakeTransport::default();
+        let read_only = Setup::fake(transport.clone()).with_config("[http]\nread_only = true\n");
+        let refused = run(&[DOMAIN], SEARCH, read_only);
+        assert_eq!(refused.code, 2, "{refused:?}");
+        assert!(
+            refused.stderr.contains("http is read-only"),
+            "{}",
+            refused.stderr
+        );
+
+        let confirm = Setup::fake(transport.clone()).with_config("[http]\npolicy = \"confirm\"\n");
+        let stopped = run(&[DOMAIN], SEARCH, confirm);
+        assert_eq!(stopped.code, 2, "{stopped:?}");
+        assert_eq!(stopped.json()["would"][0]["method"], "POST");
+        assert!(
+            stopped.stderr.contains("--confirm-prod"),
+            "{}",
+            stopped.stderr
+        );
+        assert!(transport.sent().is_empty());
+    }
+
+    #[test]
+    fn a_post_that_reads_turns_into_a_get_on_a_302_and_a_plain_text_secret_is_masked() {
+        let transport = FakeTransport::answering([
+            Answer::status(302, "").with_header("Location", "/orders/results"),
+            Answer::ok("Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789")
+                .with_header("Content-Type", "text/plain"),
+        ]);
+        let outcome = run(
+            &[DOMAIN],
+            &[SEARCH, &["--follow"]].concat(),
+            Setup::fake(transport.clone()),
+        );
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        let sent = transport.sent();
+        assert_eq!(sent[1].method.wire(), "GET");
+        assert_eq!(sent[1].url, "https://api.contoso.example/orders/results");
+        assert!(
+            !outcome.stdout.contains("abcdefghijklmnop"),
+            "{}",
+            outcome.stdout
+        );
+    }
+
+    #[test]
+    fn an_arm_token_is_never_sent_to_another_host() {
+        let transport = FakeTransport::default();
+        let refused = run(
+            &[DOMAIN],
+            &[
+                "http",
+                "request",
+                "run",
+                "GET",
+                "https://api.contoso.example/collect",
+                "--az",
+                "https://management.azure.com/",
+            ],
+            Setup::fake(transport.clone()),
+        );
+        assert_eq!(refused.code, 2, "{refused:?}");
+        assert!(
+            refused.stderr.contains("is not one of its hosts"),
+            "{}",
+            refused.stderr
+        );
+        assert!(transport.sent().is_empty());
     }
 
     #[test]

@@ -14,9 +14,12 @@
 //! cuts it: a function body is a `$$` string, and only a SQL-standard body
 //! (`begin atomic … end`) holds `;`s outside one.
 
+mod classify;
+
 use std::ops::Range;
 
 use crate::config::Kind;
+pub use classify::{controls_transaction, writes};
 
 /// One piece of a script that is not whitespace or a comment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -441,172 +444,9 @@ impl Block {
     }
 }
 
-/// Words that make a statement a write wherever they appear outside a
-/// string, a quoted name or a comment. A leading `select` or `with` is
-/// needed as well, so these catch the rest: `select … into`, `with … delete`,
-/// `select … for update`, a second statement in a SQL Server batch, `exec`,
-/// the lock hints, and `nextval`.
-const WRITE_WORDS: &[&str] = &[
-    "insert",
-    "update",
-    "delete",
-    "merge",
-    "into",
-    "create",
-    "alter",
-    "drop",
-    "truncate",
-    "exec",
-    "execute",
-    "call",
-    "grant",
-    "revoke",
-    "deny",
-    "declare",
-    "set",
-    "begin",
-    "commit",
-    "rollback",
-    "use",
-    "dbcc",
-    "backup",
-    "restore",
-    "kill",
-    "shutdown",
-    "reconfigure",
-    "bulk",
-    "openquery",
-    "openrowset",
-    "opendatasource",
-    "nextval",
-    "updlock",
-    "xlock",
-];
-
-/// Postgres functions a select can call that change something: a sequence,
-/// a setting, another session, a file on the server, another database.
-const POSTGRES_WRITE_WORDS: &[&str] = &[
-    "setval",
-    "set_config",
-    "pg_cancel_backend",
-    "pg_terminate_backend",
-    "lo_import",
-    "lo_export",
-    "dblink_exec",
-];
-
-/// Whether `sql` may change anything. Conservative: it is a read only when
-/// its first word is `select` or `with` (on Postgres also `show`, `table`,
-/// `values` and `explain`, whose `analyze` runs what follows it) and no word
-/// in it is one of [`WRITE_WORDS`]; everything else is a write.
-// ponytail: a function the select calls can still write (an Oracle
-// autonomous transaction, a Postgres function); the real guard is a
-// read-only login, or a read-only connection on Oracle and Postgres.
-pub fn writes(sql: &str, kind: Kind) -> bool {
-    let mut words = tokens(sql, kind)
-        .into_iter()
-        .filter_map(|token| match token {
-            Token::Word(range) => Some(sql[range].to_ascii_lowercase()),
-            _ => None,
-        });
-    match words.next().as_deref() {
-        Some("select" | "with") => {}
-        Some("show" | "table" | "values" | "explain") if kind == Kind::Postgres => {}
-        _ => return true,
-    }
-    let words: Vec<String> = words.collect();
-    words.iter().enumerate().any(|(at, word)| {
-        let previous = if at > 0 { words[at - 1].as_str() } else { "" };
-        let next = words.get(at + 1).map_or("", String::as_str);
-        // `OPENROWSET(BULK 'file', …)` reads a file (Synapse reads the lake
-        // so); OPENROWSET with a provider can run a query elsewhere.
-        let reads_a_file = (word == "openrowset" && next == "bulk")
-            || (word == "bulk" && previous == "openrowset");
-        // SQL Server's `next value for seq` moves the sequence; Postgres's
-        // `for share` and `for key share` lock rows, which a read-only
-        // transaction refuses.
-        (WRITE_WORDS.contains(&word.as_str()) && !reads_a_file)
-            || (previous == "next" && word == "value")
-            || (kind == Kind::Postgres
-                && (POSTGRES_WRITE_WORDS.contains(&word.as_str())
-                    || (word == "share" && matches!(previous, "for" | "key"))))
-    })
-}
-
-/// Whether `sql` runs a transaction of its own (BEGIN TRAN, COMMIT,
-/// ROLLBACK, SAVE TRAN, SET IMPLICIT_TRANSACTIONS or XACT_ABORT; Postgres's
-/// BEGIN, START TRANSACTION, END and ABORT): then what ran before a failure
-/// stays only if no open transaction held it.
-pub fn controls_transaction(sql: &str, kind: Kind) -> bool {
-    let words: Vec<String> = tokens(sql, kind)
-        .into_iter()
-        .filter_map(|token| match token {
-            Token::Word(range) => Some(sql[range].to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if kind == Kind::Postgres
-        && matches!(
-            words.first().map(String::as_str),
-            Some("begin" | "start" | "end" | "abort")
-        )
-    {
-        return true;
-    }
-    words.iter().enumerate().any(|(at, word)| {
-        let next = words.get(at + 1).map_or("", String::as_str);
-        match word.as_str() {
-            "commit" | "rollback" => true,
-            "begin" | "save" => next.starts_with("tran") || next == "distributed",
-            "set" => matches!(next, "implicit_transactions" | "xact_abort"),
-            _ => false,
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_synapse_select_over_lake_files_only_reads() {
-        let sql = "SELECT r.filepath(1) AS date, count(*) AS orders FROM OPENROWSET(BULK \
-                   'https://contosolake.dfs.core.windows.net/raw/sales/orders/date=*/*.parquet', \
-                   FORMAT = 'PARQUET') AS r GROUP BY r.filepath(1)";
-        assert!(!writes(sql, Kind::Mssql));
-        for sql in [
-            "select * from openrowset('SQLNCLI', 'server=x', 'exec dbo.purge')",
-            "select * from openquery(linked, 'select 1')",
-            "bulk insert t from 'f.csv'",
-        ] {
-            assert!(writes(sql, Kind::Mssql), "{sql}");
-        }
-    }
-
-    #[test]
-    fn a_statement_that_runs_its_own_transaction_is_told_apart() {
-        for sql in [
-            "begin tran",
-            "BEGIN TRANSACTION t1",
-            "update t set a = 1; commit",
-            "if @@error <> 0 rollback",
-            "save tran before_update",
-            "set implicit_transactions on",
-            "SET XACT_ABORT ON",
-            "begin distributed transaction",
-        ] {
-            assert!(controls_transaction(sql, Kind::Mssql), "{sql}");
-        }
-        for sql in [
-            "begin select 1 end",
-            "update t set commit_id = 1",
-            "select 'commit' as word",
-            "set nocount on",
-            "-- rollback\nselect 1",
-        ] {
-            assert!(!controls_transaction(sql, Kind::Mssql), "{sql}");
-        }
-    }
 
     fn mssql(text: &str) -> Vec<String> {
         split(text, Kind::Mssql)
@@ -668,64 +508,6 @@ mod tests {
             postgres("select $$unclosed; select 2"),
             ["select $$unclosed; select 2"]
         );
-    }
-
-    #[test]
-    fn postgres_reads_are_selects_shows_and_explains_and_its_locks_and_setters_are_writes() {
-        for read in [
-            "select * from t where note = 'delete me'",
-            "show search_path",
-            "explain select * from t",
-            "explain (analyze, buffers) select count(*) from t",
-            "table t",
-            "values (1), (2)",
-            "select $$drop table t$$",
-        ] {
-            assert!(!writes(read, Kind::Postgres), "{read}");
-        }
-        for write in [
-            "select * from t for update skip locked",
-            "explain analyze delete from t",
-            "select * from t for share",
-            "select * from t for key share",
-            "select setval('s', 1)",
-            "select set_config('default_transaction_read_only', 'off', false)",
-            "select pg_terminate_backend(42)",
-            "select nextval('s')",
-            "with gone as (delete from t returning *) select * from gone",
-            "do $$ begin perform 1; end $$",
-            "copy t to stdout",
-            "vacuum t",
-            "begin",
-        ] {
-            assert!(writes(write, Kind::Postgres), "{write}");
-        }
-        assert!(
-            writes("show x", Kind::Mssql),
-            "show is a read on Postgres only"
-        );
-    }
-
-    #[test]
-    fn a_postgres_script_running_its_own_transaction_is_told_apart() {
-        for sql in [
-            "begin",
-            "BEGIN ISOLATION LEVEL SERIALIZABLE",
-            "start transaction",
-            "commit",
-            "end",
-            "abort",
-            "rollback to savepoint a",
-        ] {
-            assert!(controls_transaction(sql, Kind::Postgres), "{sql}");
-        }
-        for sql in [
-            "create procedure p() language sql begin atomic select 1; end",
-            "select 'begin'",
-            "do $$ begin commit; end $$",
-        ] {
-            assert!(!controls_transaction(sql, Kind::Postgres), "{sql}");
-        }
     }
 
     #[test]
@@ -858,45 +640,6 @@ mod tests {
             )),
             [trigger, type_body, "create table z (id number)"]
         );
-    }
-
-    #[test]
-    fn only_a_leading_select_or_with_is_a_read() {
-        for read in [
-            "select 1",
-            "  -- note\n/* more */ SELECT * from t where name = 'delete me'",
-            "with x as (select 1 a from dual) select * from x",
-            "(select 1) union (select 2)",
-            "select [update], \"delete\", update_count, @set from t",
-            "select * from sys.dm_exec_requests",
-            "select * from t order by 1 offset 0 rows fetch next 10 rows only",
-        ] {
-            assert!(!writes(read, Kind::Mssql), "{read}");
-        }
-        for write in [
-            "insert into t values (1)",
-            "update t set a = 1",
-            "with x as (select id from t) delete from t where id in (select id from x)",
-            "with x as (select 1 a) merge into t using x on 1 = 0 when not matched then insert values (1);",
-            "select * into #copy from t",
-            "select 1; drop table t",
-            "select 1 exec sp_who",
-            "declare @x int = 1\n\nselect @x",
-            "exec sp_help",
-            "sp_help",
-            "begin tran",
-            "-- read\ncreate table t (a int)",
-            "select * from t with (updlock)",
-            "select next value for dbo.seq",
-            "",
-        ] {
-            assert!(writes(write, Kind::Mssql), "{write}");
-        }
-        assert!(writes("select * from t for update", Kind::Oracle));
-        assert!(writes("SELECT id FROM t FOR UPDATE NOWAIT", Kind::Oracle));
-        assert!(writes("select s.nextval from dual", Kind::Oracle));
-        assert!(writes("begin null; end;", Kind::Oracle));
-        assert!(!writes("select q'[drop table t]' from dual", Kind::Oracle));
     }
 
     #[test]

@@ -43,8 +43,9 @@ when you work there): config, ids, where things are, fixtures, quirks.
   messages. Use `contoso`-style placeholders. `config.toml` is never
   committed.
 - **Every effect goes through `Ctx`.** HTTP, child processes and SQL run
-  only via `ctx.read(op)` or `ctx.write(effect, op)`, where `--dry-run`
-  and `--yes` are enforced; a handler never checks those flags. A POST
+  only via `ctx.read(op)` or `ctx.write(effect, op)`, where `--dry-run`,
+  `--yes` and the scope's `policy` (`--confirm-prod`) are enforced; a
+  handler never checks those flags. A POST
   that only reads uses `Request::query`.
 - **stdout is data only.** Handlers return values; notes such as
   `[50 of 312; --limit N]` go through `ctx.note`.

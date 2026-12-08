@@ -56,6 +56,7 @@ fn object_diff(ctx: &Ctx, args: ObjectDiffArgs) -> Result<Diff> {
         let op = OnConnection {
             spec,
             client_dir: sql.client_dir.as_deref(),
+            action: "sql-object-diff",
             deadline: ctx.deadline(),
             plan: json!({"conn": spec.name, "read": "object", "object": format!("{schema}.{name}")}),
             writes: false,

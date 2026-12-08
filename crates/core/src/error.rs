@@ -41,7 +41,7 @@ impl Exit {
 ///
 /// Core finds one anywhere in an `anyhow` chain, so a handler can add context
 /// on top of it without losing the code.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Failure {
     pub exit: Exit,
     pub message: String,

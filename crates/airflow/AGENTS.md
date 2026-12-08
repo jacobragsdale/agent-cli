@@ -8,7 +8,7 @@ variables, connections over Airflow 3's REST API (`/api/v2`) or 2.9's
 `[[airflow.instance]]`: `name` (`--instance`, `pick`), `base_url`, `api`
 (`v1`, `v2`; else `probe`: `/api/v2/version`, no credential, 404 means 2,
 cached an hour), `k8s_scope`, `k8s_namespace` (a row's `pod` is
-a k8s id), `dags_repo` (`REPO[:FOLDER]`, for `repo_file`), `read_only`
+a k8s id), `dags_repo` (`REPO[:FOLDER]`, for `repo_file`), `policy`
 (else `[airflow]`'s; `Client::new` enters the scope).
 Credential: `username` with `password`, `password_env`, `password_cmd`,
 `password_kv`, or `token`, `token_env`, `token_cmd`, `token_kv`; none:

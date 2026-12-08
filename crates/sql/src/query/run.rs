@@ -9,7 +9,10 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::config::{Kind, Sql};
-use crate::db::{Fetch, KEEP_BYTES, OnConnection, ResultSet, Session, is_timeout, write_timed_out};
+use crate::db::{
+    Fetch, KEEP_BYTES, OnConnection, ResultSet, Session, is_not_cancelled, is_timeout,
+    write_timed_out,
+};
 use crate::split;
 
 use super::{door, failed_at, millis, plan, statements, summary};
@@ -48,6 +51,7 @@ fn query_run(ctx: &Ctx, args: RunArgs) -> Result<QueryResult> {
     let op = OnConnection {
         spec,
         client_dir: sql.client_dir.as_deref(),
+        action: "sql-query-run",
         deadline,
         plan: plan(spec, &statements, None),
         writes: statements.iter().any(|statement| statement.writes),
@@ -67,7 +71,12 @@ fn query_run(ctx: &Ctx, args: RunArgs) -> Result<QueryResult> {
                 let ran = session
                     .run(&statement.sql, fetch, deadline)
                     .map_err(|error| {
-                        let error = if statement.writes && is_timeout(&error) {
+                        // A statement Oracle never let go of already says it
+                        // may have run on, and as which session.
+                        let error = if statement.writes
+                            && is_timeout(&error)
+                            && !is_not_cancelled(&error)
+                        {
                             write_timed_out()
                         } else {
                             error
@@ -157,6 +166,9 @@ command! {
     "Run SQL on a connection and return every result set as JSON",
     keywords: ["select", "execute", "statement", "script", "rows", "insert", "update", "delete", "how many", "synapse", "serverless", "openrowset", "parquet"],
     example: "sql query run --conn local-mssql 'select top 5 id, name from bench.customers'",
+    // Well inside an agent shell's two minutes, so the deadline's cancel,
+    // not the harness's kill, ends a runaway statement.
+    timeout: 30,
     run: query_run,
 }
 

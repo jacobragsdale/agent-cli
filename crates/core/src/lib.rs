@@ -25,6 +25,8 @@ mod https;
 mod layers;
 mod leaf;
 mod output;
+mod pick;
+mod policy;
 mod process;
 mod proxy;
 mod registry;
@@ -48,7 +50,7 @@ pub use serde_json;
 
 pub use base_url::{check_base_url, same_origin};
 pub use cache::Cache;
-pub use config::{Config, pick};
+pub use config::Config;
 pub use credential::Credential;
 pub use ctx::{Ctx, DEFAULT_TIMEOUT, Globals, LongText, Op, Setup};
 pub use diff::{Change, Diff, DiffArgs, Rules, Side, diff, scoped};
@@ -62,6 +64,8 @@ pub use http::{
     percent_encode,
 };
 pub use https::Https;
+pub use pick::pick;
+pub use policy::Policy;
 pub use process::{Output, run_until};
 pub use proxy::Via;
 pub use registry::{

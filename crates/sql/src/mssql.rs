@@ -27,7 +27,7 @@ use serde_json::Value;
 use tiberius::error::Error as TiberiusError;
 use tiberius::{AuthMethod, Client, ColumnData, ColumnType, EncryptionLevel, QueryItem};
 use time::Date as CalendarDate;
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt as _};
 
@@ -219,7 +219,7 @@ fn cannot_connect(config: &tiberius::Config, exit: Exit, why: &str) -> anyhow::E
 
 /// A logged-in client, and a second handle on its socket.
 async fn open_driver(config: &tiberius::Config) -> Result<(Driver, std::net::TcpStream)> {
-    let tcp = TcpStream::connect(config.get_addr())
+    let tcp = connect_alive(config.get_addr())
         .await
         .map_err(|why| cannot_connect(config, Exit::Failed, &why.to_string()))?;
     // Row batches are small and frequent; Nagle would sit on them.
@@ -249,6 +249,29 @@ async fn open_driver(config: &tiberius::Config) -> Result<(Driver, std::net::Tcp
             why => cannot_connect(config, Exit::Failed, &why.to_string()),
         })?;
     Ok((driver, socket))
+}
+
+/// A TCP connection with keepalive on, so a session a VPN or firewall
+/// dropped half-open ends in an error rather than a wait for the deadline.
+// ponytail: the system's keepalive timing (two hours idle on Linux);
+// shorter wants socket2's TcpKeepalive, which is not a workspace dependency.
+async fn connect_alive(addr: String) -> std::io::Result<TcpStream> {
+    let mut last = None;
+    for addr in tokio::net::lookup_host(addr).await? {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        socket.set_keepalive(true)?;
+        match socket.connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(why) => last = Some(why),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "the host has no address")
+    }))
 }
 
 /// Runs one batch with `simple_query`, which takes several statements and
@@ -576,6 +599,20 @@ mod tests {
     use tiberius::time::{Date, DateTime, DateTime2, DateTimeOffset, Time};
 
     use super::*;
+
+    #[test]
+    fn a_connection_with_keepalive_reaches_the_server_and_a_closed_port_says_why() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        assert!(runtime.block_on(connect_alive(addr)).is_ok());
+        drop(listener);
+        let refused = runtime.block_on(connect_alive("127.0.0.1:9".to_owned()));
+        assert_eq!(
+            refused.unwrap_err().kind(),
+            std::io::ErrorKind::ConnectionRefused
+        );
+    }
 
     #[test]
     fn synapse_refusing_a_lake_file_names_lake_access_get_for_where_it_breaks() {

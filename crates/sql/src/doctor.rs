@@ -48,7 +48,8 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
     )];
     let mut client = Ok(());
     if sql.connections.iter().any(|spec| spec.kind == Kind::Oracle) {
-        client = oracle::init(sql.client_dir.as_deref());
+        let config_dir = oracle::config_dir(ctx, sql.client_dir.as_deref());
+        client = oracle::init(sql.client_dir.as_deref(), config_dir.as_deref());
         checks.push(match &client {
             Ok(()) => Check::ok(
                 "oracle client",
@@ -92,6 +93,7 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
         let op = OnConnection {
             spec,
             client_dir: sql.client_dir.as_deref(),
+            action: "sql-doctor",
             deadline,
             plan: json!({"conn": spec.name, "read": "probe"}),
             writes: false,

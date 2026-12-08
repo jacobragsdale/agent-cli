@@ -404,7 +404,7 @@ pub fn on<T>(
     spec: &Instance,
     work: impl FnOnce(&mut Session) -> Result<T>,
 ) -> Result<T> {
-    ctx.enter_scope("redis instance", &spec.name, spec.read_only);
+    ctx.enter_scope("redis instance", &spec.name, spec.policy);
     ctx.read(OnInstance {
         spec,
         deadline: ctx.deadline(),

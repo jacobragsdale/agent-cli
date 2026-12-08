@@ -71,9 +71,12 @@ pub(crate) fn append(
         "processes": meter.processes.load(Ordering::Relaxed),
     });
     let _ = path.parent().map(std::fs::create_dir_all);
-    let appended = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    // What commands a person ran is theirs alone.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let appended = options
         .open(path)
         .and_then(|mut file| writeln!(file, "{line}"));
     if appended.is_ok() && std::fs::metadata(path).is_ok_and(|meta| meta.len() > CUT_AT) {
@@ -88,8 +91,7 @@ fn cut(path: &Path) {
     let Ok(text) = std::fs::read_to_string(path) else {
         return;
     };
-    let half = text.len() / 2;
-    let start = text[..half].rfind('\n').map_or(0, |at| at + 1);
+    let start = cut_point(&text);
     let Some(dir) = path.parent() else {
         return;
     };
@@ -97,6 +99,16 @@ fn cut(path: &Path) {
         file.write_all(&text.as_bytes()[start..])?;
         file.persist(path).map(drop).map_err(|error| error.error)
     });
+}
+
+/// Where the newer half of `text` starts: after the last newline before its
+/// middle, which may fall inside a character.
+fn cut_point(text: &str) -> usize {
+    let mut half = text.len() / 2;
+    while !text.is_char_boundary(half) {
+        half -= 1;
+    }
+    text[..half].rfind('\n').map_or(0, |at| at + 1)
 }
 
 /// `agent-cli usage [--since 7d]`: the summary as JSON.
@@ -227,6 +239,13 @@ fn summary(since: When, entries: &[Value]) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_log_is_cut_at_a_line_even_when_its_middle_is_inside_a_character() {
+        let text = "a\n\u{20ac}\u{20ac}\n";
+        assert_eq!(super::cut_point(text), 2);
+        assert_eq!(super::cut_point("\u{20ac}\u{20ac}\u{20ac}"), 0);
+    }
+
     use super::*;
 
     fn strings(words: &[&str]) -> Vec<String> {

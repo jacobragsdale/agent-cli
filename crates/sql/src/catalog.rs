@@ -120,20 +120,20 @@ pub(crate) fn catalog_read<'a>(
     ctx: &'a Ctx,
     sql: &'a Sql,
     spec: &'a crate::config::Connection,
-    what: &str,
+    action: &'static str,
     query: String,
 ) -> OnConnection<'a, impl FnOnce(&mut Session) -> Result<Vec<Vec<Value>>> + 'a> {
     OnConnection {
         spec,
         client_dir: sql.client_dir.as_deref(),
+        action,
         deadline: ctx.deadline(),
-        plan: json!({"conn": spec.name, "read": what}),
+        plan: json!({"conn": spec.name, "read": action}),
         writes: false,
         work: move |session: &mut Session| rows(session, &query, ctx),
     }
 }
 
-/// Every row of a catalog query.
 pub(crate) fn rows(session: &mut Session, sql: &str, ctx: &Ctx) -> Result<Vec<Vec<Value>>> {
     let ran = session.run(sql, Fetch::ALL, ctx.deadline())?;
     Ok(ran.sets.into_iter().flat_map(|set| set.rows).collect())

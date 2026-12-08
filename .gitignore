@@ -5,3 +5,4 @@
 /.port-notes/
 config.toml
 !/fixtures/world/config.toml
+secrets.toml

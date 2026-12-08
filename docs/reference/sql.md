@@ -1,15 +1,18 @@
-# sql — SQL Server/Oracle/Postgres (8 commands)
+# sql — SQL Server/Oracle/Postgres (11 commands)
 
 | Command | Effect | Summary |
 |---|---|---|
 | [`sql query run`](#sql-query-run) | read or write | Run SQL on a connection and return every result set as JSON |
 | [`sql query bench`](#sql-query-bench) | read or write | Time a query over several runs: connect, first row and total latency |
+| [`sql query explain`](#sql-query-explain) | read | Show the plan a database picks for a statement, leaving its data untouched |
 | [`sql object list`](#sql-object-list) | read | List tables and views, procedures, functions, packages and sequences |
 | [`sql object get`](#sql-object-get) | read | Show a view, procedure, function or package's source, or a table's columns |
 | [`sql object diff`](#sql-object-diff) | read | Compare a table or procedure in two databases: columns, keys, indexes, source |
 | [`sql schema list`](#sql-schema-list) | read | List the schemas (owners) of a database |
 | [`sql schema diff`](#sql-schema-diff) | read | Compare two schemas: objects on one side only, columns, keys, indexes, source |
 | [`sql connection list`](#sql-connection-list) | read | List the configured database connections (never their passwords) |
+| [`sql session list`](#sql-session-list) | read | List your own sessions on a database and what each one is running |
+| [`sql session cancel`](#sql-session-cancel) | destructive | Cancel the statement one of your own database sessions left on the server |
 
 ### sql query run
 
@@ -20,7 +23,7 @@ agent-cli sql query run — Run SQL on a connection and return every result set 
   --max-rows int   Keep at most this many rows of each result set (default 1000)
   --sql-file path  The SQL from a file
 Returns: {results[{columns[],types[],rows[],rows_affected,truncated}],elapsed_ms}
-Read or write, decided by the input: a write honours --dry-run and may need --yes. Globals: --fields --raw --timeout --output
+Read or write, decided by the input: a write honours --dry-run and may need --yes. Globals: --fields --raw --timeout (default 30s) --output
 e.g. agent-cli sql query run --conn local-mssql 'select top 5 id, name from bench.customers'
 ```
 
@@ -31,11 +34,23 @@ agent-cli sql query bench — Time a query over several runs: connect, first row
   <sql> str        The SQL, or - to read it from stdin
   --conn str       Connection name from `sql connection list`; defaults to the only one
   --runs int       How many times to run it on one connection (a busy server pays for each one) (default 5)
-  --max-rows int   Keep at most this many rows of each result set, ending the read there (default: read every row each run)
+  --max-rows int   Keep at most this many rows of each result set, ending the read there: five runs of a whole big table are five full scans (default 1000)
   --sql-file path  The SQL from a file
 Returns: {runs,requested,rows,phases[{phase,min_ms,p50_ms,p95_ms,max_ms}]}
 Read or write, decided by the input: a write honours --dry-run and may need --yes. Globals: --fields --raw --timeout --output
 e.g. agent-cli sql query bench --conn local-mssql --runs 5 'select count(*) from bench.orders'
+```
+
+### sql query explain
+
+```text
+agent-cli sql query explain — Show the plan a database picks for a statement, leaving its data untouched
+  <sql> str        One statement (one batch on SQL Server) without EXPLAIN, or - to read it from stdin
+  --conn str       Connection name from `sql connection list`; defaults to the only one
+  --sql-file path  The statement from a file
+Returns: {conn,plan[],elapsed_ms}
+Read. Globals: --fields --raw --timeout --output
+e.g. agent-cli sql query explain --conn local-mssql 'select * from bench.orders where customer_id = 7'
 ```
 
 ### sql object list
@@ -112,7 +127,29 @@ e.g. agent-cli sql schema diff qa:dbo prod:dbo
 
 ```text
 agent-cli sql connection list — List the configured database connections (never their passwords)
-Returns: [{name,kind,host,port,database,service,user,auth}]
+Returns: [{name,kind,host,port,database,service,sid,user,auth}]
 Read. Globals: --fields --raw --timeout --output
 e.g. agent-cli sql connection list --fields name,kind,host,database,service
+```
+
+### sql session list
+
+```text
+agent-cli sql session list — List your own sessions on a database and what each one is running
+  --conn str   Connection name from `sql connection list`; defaults to the only one
+  --limit int  Most rows to return (default 50)
+Returns: [{id,current,status,program,seconds,statement}]
+Read. Globals: --fields --raw --timeout --output
+e.g. agent-cli sql session list --conn local-mssql --fields id,status,seconds,statement
+```
+
+### sql session cancel
+
+```text
+agent-cli sql session cancel — Cancel the statement one of your own database sessions left on the server
+ *<id> str    The session's id as `sql session list` prints it: Oracle's SID,SERIAL#, SQL Server's session id, Postgres's pid
+  --conn str  Connection name from `sql connection list`; defaults to the only one
+Returns: {id,conn,sent}
+Destructive: needs --yes; --dry-run shows the change without making it. * required. Globals: --fields --raw --timeout --output
+e.g. agent-cli sql session cancel --conn local-mssql 57 --yes
 ```

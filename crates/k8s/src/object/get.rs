@@ -2,7 +2,7 @@
 //! json`, trimmed of the bookkeeping. Whether the kind is namespaced (from
 //! `k8s kind`) decides how its ref reads.
 
-use agent_cli_core::{Ctx, command};
+use agent_cli_core::{Ctx, Failure, command};
 use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crate::kind::kind_named;
 use crate::kubectl::At;
-use crate::shape::trim;
+use crate::shape::{hide_secret_values, trim};
 
 #[derive(clap::Args)]
 pub struct ObjectGetArgs {
@@ -45,6 +45,15 @@ fn object_get(ctx: &Ctx, args: ObjectGetArgs) -> Result<ObjectDetail> {
         args.at.named_cluster(ctx, &args.object)?
     };
     let qualified = kind.qualified();
+    let secret = kind.kind == "Secret" && kind.api_version == "v1";
+    if args.yaml && secret {
+        return Err(Failure::usage("a Secret's YAML holds its values, so --yaml is refused for it")
+            .hint(format!(
+                "agent-cli k8s object get {} {}  (values shown as sizes), or agent-cli k8s secret get {} KEY --reveal",
+                args.kind, args.object, args.object
+            ))
+            .into());
+    }
     if args.yaml {
         // ponytail: kubectl's own YAML: managedFields hidden (its default),
         // the last-applied annotation kept; trimming it needs a YAML writer.
@@ -54,7 +63,13 @@ fn object_get(ctx: &Ctx, args: ObjectGetArgs) -> Result<ObjectDetail> {
             text: Some(target.read(ctx, &["get", &qualified, &name, "-o", "yaml"])?),
         });
     }
-    let item = target.json(ctx, &["get", &qualified, &name, "-o", "json"])?;
+    let mut item = target.json(ctx, &["get", &qualified, &name, "-o", "json"])?;
+    if !hide_secret_values(&mut item).is_empty() {
+        ctx.note(format!(
+            "[secret values hidden, sizes shown; to decode one: agent-cli k8s secret get {} KEY --reveal]",
+            target.id(&item)
+        ));
+    }
     Ok(ObjectDetail {
         id: target.id(&item),
         manifest: Some(trim(item)),
@@ -110,6 +125,40 @@ mod tests {
                 .unwrap()
                 .starts_with("apiVersion:")
         );
+    }
+
+    #[test]
+    fn a_secret_comes_with_its_values_hidden_and_refuses_yaml() {
+        let outcome = k8s(&["k8s", "object", "get", "secret", "qa/dev/orders-db"]);
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        let manifest = &outcome.json()["manifest"];
+        assert_eq!(
+            manifest["data"],
+            json!({"password": "*** (7 bytes)", "username": "*** (6 bytes)"})
+        );
+        assert!(
+            !outcome.stdout.contains("aHVudGVyMg=="),
+            "{}",
+            outcome.stdout
+        );
+        assert!(
+            outcome
+                .stderr
+                .contains("agent-cli k8s secret get qa/dev/orders-db KEY --reveal"),
+            "{}",
+            outcome.stderr
+        );
+
+        let outcome = k8s(&[
+            "k8s",
+            "object",
+            "get",
+            "secrets",
+            "qa/dev/orders-db",
+            "--yaml",
+        ]);
+        assert_eq!(outcome.code, 2, "{outcome:?}");
+        assert!(!outcome.stdout.contains("aHVudGVyMg=="));
     }
 
     #[test]

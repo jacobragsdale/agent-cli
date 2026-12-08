@@ -46,6 +46,7 @@ fn schema_diff(ctx: &Ctx, args: SchemaDiffArgs) -> Result<Diff> {
         let op = OnConnection {
             spec,
             client_dir: sql.client_dir.as_deref(),
+            action: "sql-schema-diff",
             deadline: ctx.deadline(),
             plan: json!({"conn": spec.name, "read": "schema", "schema": schema}),
             writes: false,

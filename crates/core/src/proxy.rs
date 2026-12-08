@@ -143,11 +143,17 @@ impl Ctx {
         let Some((host, port)) = host else {
             return Ok(false);
         };
-        let entries = match self
-            .config()
-            .merged()
-            .and_then(|table| table.get("core"))
-            .and_then(|core| core.get("no_proxy"))
+        let set = self.config().core("no_proxy");
+        let entries = match set
+            .map(Value::String)
+            .or_else(|| {
+                self.config()
+                    .merged()?
+                    .get("core")?
+                    .get("no_proxy")
+                    .cloned()
+            })
+            .as_ref()
         {
             Some(Value::Array(items)) => items
                 .iter()
@@ -173,22 +179,36 @@ impl Ctx {
     }
 
     /// `[core] proxy_password` from wherever it is kept, resolved once a run.
+    ///
+    /// The lock is not held while it resolves: a `proxy_password_kv` reads
+    /// Key Vault, whose request asks this for the proxy again. That inner
+    /// request goes without the password (a proxy that wants one says so with
+    /// a 407, which names the keys), rather than waiting on itself forever.
     fn proxy_password(&self) -> Result<Option<Secret>> {
-        let mut held = locked(&self.proxy_password);
-        if let Some(password) = held.as_ref() {
+        thread_local! {
+            static RESOLVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if let Some(password) = locked(&self.proxy_password).as_ref() {
             return Ok(password.clone());
         }
-        let key = |name: &str| self.config().core(name);
-        let credential = Credential::from_keys(
-            "proxy_password",
-            key("proxy_password"),
-            key("proxy_password_env"),
-            key("proxy_password_cmd"),
-            key("proxy_password_kv"),
-        )
-        .map_err(|why| Failure::setup(format!("[core] {why}")))?;
-        let password = credential.map(|c| c.resolve(self)).transpose()?;
-        *held = Some(password.clone());
+        if RESOLVING.with(|resolving| resolving.replace(true)) {
+            return Ok(None);
+        }
+        let resolved = (|| {
+            let key = |name: &str| self.config().core(name);
+            let credential = Credential::from_keys(
+                "proxy_password",
+                key("proxy_password"),
+                key("proxy_password_env"),
+                key("proxy_password_cmd"),
+                key("proxy_password_kv"),
+            )
+            .map_err(|why| Failure::setup(format!("[core] {why}")))?;
+            credential.map(|c| c.resolve(self)).transpose()
+        })();
+        RESOLVING.with(|resolving| resolving.set(false));
+        let password = resolved?;
+        *locked(&self.proxy_password) = Some(password.clone());
         Ok(password)
     }
 
@@ -524,6 +544,56 @@ mod tests {
             "{detail}"
         );
         assert!(!detail.contains("s3cret"));
+    }
+
+    #[test]
+    fn core_variables_choose_the_proxy_and_its_exemptions_for_one_call() {
+        let mut setup = Setup::fake(FakeTransport::default());
+        setup.config = crate::Config::parse(
+            "config.toml",
+            Some(
+                "[core]\nproxy = \"http://proxy.contoso.example:8080\"\nno_proxy = [\"10.0.0.0/8\"]\n",
+            ),
+            vec![
+                (
+                    "AGENT_CLI_CORE_PROXY".into(),
+                    "http://other.contoso.example:3128".into(),
+                ),
+                (
+                    "AGENT_CLI_CORE_NO_PROXY".into(),
+                    "api.contoso.example".into(),
+                ),
+            ],
+        );
+        let ctx = ctx(setup);
+        let via = ctx.via("https://web.contoso.example/").unwrap().unwrap();
+        assert_eq!(via.url, "http://other.contoso.example:3128");
+        assert!(ctx.via("https://api.contoso.example/").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_proxy_password_kept_in_key_vault_is_read_without_waiting_on_itself() {
+        let transport = crate::testing::FakeTransport::answering([crate::testing::Answer::json(
+            &serde_json::json!({"value": "pw"}),
+        )]);
+        let setup = Setup::fake(transport.clone()).with_config(
+            "[core]\nvault = \"kv-contoso-dev\"\nproxy = \"http://proxy.contoso.example:8080\"\nproxy_user = \"agent\"\nproxy_password_kv = true\n",
+        );
+        let ctx = ctx(setup);
+        let via = ctx.via("https://api.contoso.example/").unwrap().unwrap();
+        assert_eq!(via.password.as_ref().map(Secret::expose), Some("pw"));
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].url.starts_with(
+                "https://kv-contoso-dev.vault.azure.net/secrets/agentcli-core-proxy-password"
+            ),
+            "{}",
+            sent[0].url
+        );
+        // Kept for the run: no second read.
+        ctx.via("https://web.contoso.example/").unwrap();
+        assert_eq!(transport.sent().len(), 1);
     }
 
     #[test]

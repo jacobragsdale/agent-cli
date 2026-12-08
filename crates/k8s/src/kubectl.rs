@@ -177,7 +177,7 @@ impl At {
                 _ => failure,
             },
         )?;
-        ctx.enter_scope("k8s scope", &scope.name, scope.read_only);
+        ctx.enter_scope("k8s scope", &scope.name, scope.policy()?);
         Ok(scope.clone())
     }
 

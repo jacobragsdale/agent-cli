@@ -31,8 +31,9 @@ is shared; only Azure signs in as each person.
   `agentcli-SECTION-ENTRY-KEY`; `agent-cli config` prints each name.
   `scripts/vault-put.sh VAULT/SECRET ENV` puts a value there from stdin.
   Every teammate needs Key Vault Secrets User on that vault.
-- **Prod entries** keep `read_only = true`, which refuses every write before
-  it is sent. Give them logins that can only read as well: on SQL Server the
+- **Prod entries** get `policy = "confirm"` (a change prints its plan and
+  waits for a person's yes, `--confirm-prod`) or `policy = "read_only"`,
+  which refuses every write before it is sent. Give them logins that can only read as well: on SQL Server the
   login is the only guard, since it has no read-only session.
 - **Oracle** connections use the Instant Client that `install.sh` installs;
   keep `[sql] oracle_client_dir` as it is.

@@ -6,7 +6,7 @@ adds a join or a bound. Never calls azure: joins are ids it prints.
 ## Config
 `[[k8s.scope]]` (`scope.rs`): `name` (`--cluster`), `context` (the kube
 context, else `name`), `namespaces` (one or a list; empty: all),
-`read_only` (over `[k8s]`'s, entered by `At`). kubectl's kubeconfig
+`policy` (over `[k8s]`'s, entered by `At`). kubectl's kubeconfig
 (and `kubelogin` for AKS) sign in.
 
 ## Ids
@@ -42,19 +42,19 @@ A command is `<resource>/<verb>.rs`; copy a sibling.
   `dry_run(argv)`.
 
 ## Fixtures
-Tests run `scripts/fake/kubectl` over `fixtures/cluster.json` (contexts
-`aks-qa`, `aks-prod`; a kind is data; `server`, `top`, `access`, `exec`
-answer version, metrics, can-i, `pod run`). Trials read
+Tests run `scripts/fake/kubectl` (teach it new flags) over
+`fixtures/cluster.json` (`aks-qa`, `aks-prod`; a kind is data; `server`,
+`top`, `access`, `exec`: version, metrics, can-i, `pod run`). Trials read
 `fixtures/world/kubectl.json` (scopes `prod`, `staging`); facts
 `fixtures/world/facts/k8s.md`; checks `crates/cli/tests/world_k8s.rs`.
 
 ## Quirks
 - Every call is `kubectl --context C --request-timeout=10s …`, killed at
   the deadline.
-- A new kubectl flag may need teaching `scripts/fake/kubectl`.
 - Node events carry the name as uid: `node get` matches kind and name.
-- Only `secret get` (a `Reveal`) prints values; `pod run` masks those named
-  like secrets. `pod get` lists `secret_refs` with Key Vault ids (`kv`).
+- Only `secret get` (a `Reveal`) prints values; `object get|diff` show
+  sizes (`shape::hide_secret_values`), `pod run` masks secret-like names.
+  `pod get` lists `secret_refs` with Key Vault ids (`kv`).
 
 ## Never needed
 Other crates' sources, `docs/reference/`.

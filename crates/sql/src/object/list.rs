@@ -38,7 +38,7 @@ fn object_list(ctx: &Ctx, args: ObjectListArgs) -> Result<Vec<ObjectRow>> {
             limit: Some(args.limit),
         },
     );
-    let rows = ctx.read(catalog_read(ctx, &sql, spec, "objects", query))?;
+    let rows = ctx.read(catalog_read(ctx, &sql, spec, "sql-object-list", query))?;
     let total = rows.first().map_or(0, |row| whole(row, 4));
     if usize::try_from(total).unwrap_or(usize::MAX) > rows.len() {
         ctx.note(format!(

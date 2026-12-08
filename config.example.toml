@@ -12,17 +12,21 @@
 # holds it), KEY_cmd (a command that prints it, such as `pass show NAME`),
 # which lets many connections share one password, or KEY_kv = "VAULT/SECRET"
 # (a team's shared login in Key Vault, read with your `az login` and kept in
-# secrets.toml beside this file; `agent-cli config pull` reads them all
+# secrets.toml under ~/.local/state/agent-cli; `agent-cli config pull` reads them all
 # again, and a kept value that stops signing in is read again by itself).
 # KEY_kv = true names the secret for you: agentcli-SECTION-ENTRY-KEY in
 # [core] vault, so a [[sql.connection]] named reporting-prod reads
 # agentcli-sql-reporting-prod-password; `agent-cli config` prints each name.
 #
-# read_only = true in a section refuses every change agent-cli would make
-# there (exit 2, before anything is sent); on one entry of a list (a sql
-# connection, a k8s scope, an airflow, controlm or redis instance) it
-# overrides its section's. No flag or variable lifts it: read_only = false
-# on the entry in your own file does.
+# policy says what a change meets: "allow" (it runs; a destructive one still
+# needs --yes), "confirm" (it prints its plan and exits 2 until a person
+# agrees and the agent adds --confirm-prod) or "read_only" (refused, exit 2,
+# before anything is sent, whatever the flags). In a section it covers every
+# entry; on one entry of a list (a sql connection, a k8s scope, an airflow,
+# controlm or redis instance) it overrides its section's, and [kv] or [aks]
+# overrides [azure]. read_only = true is the older spelling of
+# policy = "read_only". No flag or variable changes it: the entry in your
+# own file does.
 #
 # Every key below is commented out: uncomment the ones you need.
 
@@ -31,7 +35,7 @@
 #                                        # read first and this file over it: a key
 #                                        # here wins, and an entry of a list such
 #                                        # as [[sql.connection]] merges by name, so
-#                                        # name = "prod" with read_only = false
+#                                        # name = "prod" with policy = "allow"
 #                                        # changes only that key; a relative path
 #                                        # is beside this file
 # releases = "https://keeper.contoso.example/api/v1/repositories/agent-cli/download"
@@ -108,7 +112,8 @@
 # name = "dev"
 # context = "aks-contoso-dev"            # the kubeconfig context; the name when left out
 # namespaces = ["web", "jobs"]           # or one string; left out: every namespace
-# read_only = true                       # refuse every change in this scope
+# policy = "confirm"                     # or "allow", "read_only": what a change
+#                                        # in this scope meets
 
 # [sql]
 # Where Oracle's Instant Client is, for Oracle connections only. Precedence:
@@ -117,7 +122,13 @@
 # Linux also needs libaio, and its run path set (patchelf --set-rpath '$ORIGIN')
 # or LD_LIBRARY_PATH. A leading ~/ is your home directory.
 # oracle_client_dir = "~/.local/opt/oracle/instantclient_23_26"
-# read_only = true                       # refuse every change on every connection
+# The client reads its sqlnet.ora from ~/.config/agent-cli/oracle, written
+# once with DIAG_SIGHANDLER_ENABLED=FALSE, unless TNS_ADMIN is set or the
+# client's network/admin holds one.
+# policy = "read_only"                   # refuse every change on every connection
+# disable_oob = true                     # oracle: send a break (the cancel at
+#                                        # --timeout or a signal) in band, for a
+#                                        # VPN or firewall that drops TCP urgent data
 #
 # [[sql.connection]]
 # name = "reporting"                     # what --conn takes; the only one is the default
@@ -130,8 +141,8 @@
 # password = "..."                       # or password_env, password_cmd (run
 #                                        # under the command's deadline, its
 #                                        # trailing newline dropped), password_kv
-# read_only = true                       # refuse every change here (overrides
-#                                        # [sql] read_only); Oracle also runs
+# policy = "read_only"                   # refuse every change here (overrides
+#                                        # [sql]'s); Oracle also runs
 #                                        # reads in SET TRANSACTION READ ONLY,
 #                                        # Postgres sessions start read-only
 # trust_cert = false                     # mssql and postgres: accept any certificate
@@ -168,7 +179,9 @@
 # name = "ledger"
 # kind = "oracle"
 # host = "ora.contoso.example"
-# service = "LEDGER"                     # oracle only: the service name
+# service = "LEDGER"                     # oracle only: the service name, or
+#                                        # sid = "LEDGER1" for the instance's SID
+# disable_oob = false                    # oracle only; overrides [sql]'s
 # user = "app_reader"
 # password_env = "CONTOSO_DB_PASSWORD"   # one password shared by connections
 # password_kv = "kv-contoso-team/ledger-reader"  # or a team's, from Key Vault
@@ -255,8 +268,8 @@
 # username = "agent"
 # password = "..."
 # k8s_scope = "prod"
-# read_only = true                       # refuse every change here (overrides
-#                                        # [airflow] read_only)
+# policy = "confirm"                     # a person agrees to each change
+#                                        # (overrides [airflow]'s)
 
 # [[controlm.instance]]
 # One per BMC Control-M Enterprise Manager (on-prem), over its Automation API.
@@ -274,8 +287,8 @@
 # token = "..."                          # instead of username and password:
 #                                        # an API token (or token_env, token_cmd,
 #                                        # token_kv)
-# read_only = true                       # refuse every change here (overrides
-#                                        # [controlm] read_only)
+# policy = "confirm"                     # a person agrees to each change
+#                                        # (overrides [controlm]'s)
 # utc_offset = "-05:00"                  # the Control-M/Servers' clock, which
 #                                        # every time the API prints and takes
 #                                        # is on; default +00:00

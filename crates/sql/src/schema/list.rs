@@ -32,7 +32,7 @@ fn schema_list(ctx: &Ctx, args: SchemaListArgs) -> Result<Vec<String>> {
             format!("select n.nspname from pg_namespace n where {PG_SCHEMAS} order by n.nspname")
         }
     };
-    let rows = ctx.read(catalog_read(ctx, &sql, spec, "schemas", query))?;
+    let rows = ctx.read(catalog_read(ctx, &sql, spec, "sql-schema-list", query))?;
     let mut schemas: Vec<String> = rows.iter().map(|row| text(row, 0)).collect();
     if schemas.len() > args.limit {
         ctx.note(format!("[{} of {}; --limit N]", args.limit, schemas.len()));

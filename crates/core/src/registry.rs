@@ -26,7 +26,7 @@ use crate::error::Failure;
 pub const VERBS: &[&str] = &[
     "list", "get", "create", "update", "delete", "run", "wait", "cancel", "retry", "logs", "vote",
     "complete", "abandon", "link", "comment", "approve", "reject", "connect", "restart", "scale",
-    "bench", "preview", "diff",
+    "bench", "preview", "diff", "explain",
 ];
 
 /// Words core owns; no domain may take one.
@@ -34,7 +34,16 @@ pub const BUILTINS: &[&str] = &["search", "doctor", "config", "usage", "help"];
 
 /// Flags core strips from anywhere on the line; no command may declare one.
 pub const GLOBAL_FLAGS: &[&str] = &[
-    "fields", "raw", "dry-run", "yes", "reveal", "timeout", "output", "no-cache", "help",
+    "fields",
+    "raw",
+    "dry-run",
+    "yes",
+    "confirm-prod",
+    "reveal",
+    "timeout",
+    "output",
+    "no-cache",
+    "help",
 ];
 
 /// Flag names agents reach for that mean a canonical one. Declaring one is

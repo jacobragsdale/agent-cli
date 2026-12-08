@@ -13,6 +13,7 @@ mod der;
 mod doctor;
 mod openapi;
 mod operation;
+mod pin;
 mod request;
 mod schema;
 mod spec;
