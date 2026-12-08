@@ -52,6 +52,7 @@ impl Live {
             .env("AGENT_CLI_CONFIG", self.dir.path().join(config))
             // Never a person's usage log or denied.json.
             .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+            .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
             .env("AGENT_CLI_TEST_KEEPER_TOKEN", token)
             .current_dir(self.dir.path())

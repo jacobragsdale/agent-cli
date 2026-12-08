@@ -270,6 +270,13 @@ mapped "crash looping" to the field `restarts`, whose stem is the verb
 `restart`, so `k8s deployment restart` ranked first for "worker pod crash
 looping"; the synonym now points at `status` and `ready`.
 
+The gate also lists the labeled queries search called unanswerable (`unsure`):
+a word no command holds, such as `postgres` before sql took it as a synonym,
+is the usual cause, and a synonym or keyword is the fix. A task no command
+does belongs in `crates/cli/search.toml` as `[[outside]] text = "…"`, and
+its product word in core's `OUTSIDE` when a query names one; a domain that
+comes to cover it deletes both.
+
 ## 7. Write a fixture test
 
 Tests sit in the command's file and are named as sentences; one that covers

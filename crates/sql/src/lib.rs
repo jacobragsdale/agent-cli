@@ -53,6 +53,8 @@ pub const DOMAIN: Domain = Domain {
         ("oracle", &["sql"]),
         ("pg", &["sql"]),
         ("psql", &["sql"]),
+        ("postgres", &["sql"]),
+        ("postgresql", &["sql"]),
         ("materialized view", &["object"]),
         ("synapse", &["sql"]),
         ("db", &["sql"]),

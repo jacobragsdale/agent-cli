@@ -64,7 +64,7 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
                     _ => format!("{} signs in", instance.auth_source()),
                 };
                 checks.push(Check::ok(
-                    format!("{name} credential"),
+                    format!("{name} access"),
                     format!(
                         "{who}{version} at {}; servers: {}",
                         instance.base_url,
@@ -84,7 +84,7 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
                         )
                     });
                 checks.push(Check::failed(
-                    format!("{name} credential"),
+                    format!("{name} access"),
                     format!("{error:#}"),
                     hint,
                 ));

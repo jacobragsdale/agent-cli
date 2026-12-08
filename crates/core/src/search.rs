@@ -11,11 +11,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{Context, Result};
-use serde::Deserialize;
-
 use crate::discover::{required_args, return_fields};
 use crate::registry::{Command, Domain, Effect};
+use crate::verdict::{ESCAPES, Verdict, verdict};
+use crate::words::{Kind, split_words, stem, terms, tokens};
 
 pub(crate) const STOP: &[&str] = &[
     "a", "an", "the", "to", "for", "of", "in", "on", "with", "from", "by", "and", "or", "is",
@@ -27,7 +26,7 @@ pub(crate) const STOP: &[&str] = &[
 /// Words that ask to see something without saying what: they add their verb
 /// synonyms' score but do not count toward the share of words matched, so
 /// "show" matching `list` cannot outweigh the words that name the thing.
-const FILLER: &[&str] = &["show", "view", "display", "see"];
+pub(crate) const FILLER: &[&str] = &["show", "view", "display", "see"];
 
 /// A query starting with one of these asks to read something, so writes and
 /// destructive commands rank at half their score. Not "how" ("how do I
@@ -38,7 +37,7 @@ const QUESTIONS: &[&str] = &[
 ];
 
 /// Verb synonyms, weighted half a direct hit.
-const SYNONYMS: &[(&str, &[&str])] = &[
+pub(crate) const SYNONYMS: &[(&str, &[&str])] = &[
     ("remove", &["delete"]),
     ("delete", &["remove"]),
     ("add", &["create"]),
@@ -93,6 +92,17 @@ const SYNONYMS: &[(&str, &[&str])] = &[
     ("ago", &["since"]),
 ];
 
+/// What a prefix match is worth against a whole word: less, so a word
+/// spelled out always outranks one it starts.
+const PREFIX: f64 = 0.6;
+/// The endings a query word may run past an indexed word it starts with and
+/// still match it (`connect` for `connection`), so a second word never does
+/// (`service` for `servicebus`, `sent` for `sentry`).
+const ENDINGS: &[&str] = &[
+    "s", "es", "ed", "er", "ers", "or", "ors", "ing", "ings", "ion", "ions", "al", "ly", "ment",
+    "ments", "y",
+];
+
 /// Path, summary, keywords, arg names, return field names.
 const WEIGHTS: [f64; 5] = [3.0, 2.0, 1.0, 0.4, 0.4];
 
@@ -100,6 +110,9 @@ pub(crate) struct Hit<'a> {
     pub score: f64,
     /// The share of query words that matched something.
     pub coverage: f64,
+    /// The share of the words naming a thing (not verbs, filler or ids)
+    /// that matched: how sure search is that this command is what was asked.
+    pub content: f64,
     pub command: &'a Command,
 }
 
@@ -111,13 +124,19 @@ struct Doc<'a> {
 
 /// Every command that matches any query word, best first.
 pub(crate) fn rank<'a>(domains: &'a [Domain], query: &str) -> Vec<Hit<'a>> {
+    rank_words(domains, query).0
+}
+
+/// [`rank`], and the words naming a thing that no command knows at all
+/// (`helm`, `servicebus`): the sign of a question agent-cli cannot answer.
+pub(crate) fn rank_words<'a>(domains: &'a [Domain], query: &str) -> (Vec<Hit<'a>>, Vec<String>) {
     let docs: Vec<Doc<'a>> = domains
         .iter()
         .flat_map(|domain| domain.commands)
         .map(doc)
         .collect();
     if docs.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let n = docs.len() as f64;
     let mut average = [0.0; 5];
@@ -141,8 +160,16 @@ pub(crate) fn rank<'a>(domains: &'a [Domain], query: &str) -> Vec<Hit<'a>> {
         .map(|domain| (domain.name, expand(domain.synonyms, query, &df)))
         .collect();
     if by_domain.values().next().is_none_or(Vec::is_empty) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
+    let words = tokens(query);
+    let content = |slot: usize| words.get(slot).is_some_and(|word| word.1 == Kind::Content);
+    let named = (0..words.len()).filter(|slot| content(*slot)).count();
+    let unknown: Vec<String> = (0..words.len())
+        .filter(|slot| content(*slot))
+        .filter(|slot| by_domain.values().all(|slots| slots[*slot].is_empty()))
+        .map(|slot| words[slot].0.clone())
+        .collect();
     let question = split_words(query)
         .first()
         .is_some_and(|word| QUESTIONS.contains(&word.as_str()));
@@ -161,7 +188,7 @@ pub(crate) fn rank<'a>(domains: &'a [Domain], query: &str) -> Vec<Hit<'a>> {
         let Some(expansions) = by_domain.get(doc.command.path[0]) else {
             continue;
         };
-        let (mut total, mut matched) = (0.0, 0);
+        let (mut total, mut matched, mut things) = (0.0, 0, 0);
         for (slot, expansion) in expansions.iter().enumerate() {
             let mut best: f64 = 0.0;
             for (term, weight) in expansion {
@@ -180,22 +207,29 @@ pub(crate) fn rank<'a>(domains: &'a [Domain], query: &str) -> Vec<Hit<'a>> {
             }
             if best > 0.0 {
                 matched += usize::from(!filler[slot]);
+                things += usize::from(content(slot));
                 total += best;
             }
         }
-        if total > 0.0 {
+        // Filler alone ("show foobar") scores nothing: zero coverage.
+        if total > 0.0 && matched > 0 {
             let coverage = matched as f64 / counted as f64;
             let asks =
                 question && matches!(doc.command.effect, Effect::Write | Effect::Destructive);
             hits.push(Hit {
                 score: total * coverage * coverage * if asks { 0.5 } else { 1.0 },
                 coverage,
+                content: if named == 0 {
+                    1.0
+                } else {
+                    things as f64 / named as f64
+                },
                 command: doc.command,
             });
         }
     }
     hits.sort_by(|a, b| b.score.total_cmp(&a.score));
-    hits
+    (hits, unknown)
 }
 
 /// Each query word as the indexed terms it can match, with a weight: itself
@@ -242,10 +276,13 @@ fn expand<'d>(
                 for &term in df.keys() {
                     let score = if term == wanted {
                         weight
-                    } else if (wanted.len() >= 3 && term.starts_with(&wanted))
-                        || (term.len() >= 4 && wanted.starts_with(term))
+                    } else if (wanted.len() >= 4 && term.starts_with(&wanted))
+                        || (term.len() >= 4
+                            && wanted
+                                .strip_prefix(term)
+                                .is_some_and(|ending| ENDINGS.contains(&ending)))
                     {
-                        weight * 0.7
+                        weight * PREFIX
                     } else {
                         continue;
                     };
@@ -256,43 +293,6 @@ fn expand<'d>(
             expansion
         })
         .collect()
-}
-
-/// The query's words that count: all but stop words, or all of them when
-/// nothing else is left. A version (`v1.4.2`, `2.0`) is one word, `tag`:
-/// what a release is cut and an image is named by.
-fn terms(query: &str) -> Vec<String> {
-    let words: Vec<String> = query
-        .split_whitespace()
-        .flat_map(|token| {
-            if is_version(token.trim_matches(|c: char| !c.is_alphanumeric())) {
-                vec!["tag".to_owned()]
-            } else {
-                split_words(token)
-            }
-        })
-        .collect();
-    let terms: Vec<String> = words
-        .iter()
-        .filter(|word| !STOP.contains(&word.as_str()))
-        .cloned()
-        .collect();
-    if terms.is_empty() { words } else { terms }
-}
-
-/// `v1.4.2`, `1.4`, `2.0.1`: digits in two or three dotted parts.
-// ponytail: no pre-release suffixes (`1.4.2-rc1` reads as words); an IP
-// address has four parts, so it never reads as a version.
-fn is_version(token: &str) -> bool {
-    let parts: Vec<&str> = token
-        .strip_prefix(['v', 'V'])
-        .unwrap_or(token)
-        .split('.')
-        .collect();
-    (2..=3).contains(&parts.len())
-        && parts
-            .iter()
-            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 fn doc(command: &Command) -> Doc<'_> {
@@ -326,8 +326,6 @@ fn doc(command: &Command) -> Doc<'_> {
     }
 }
 
-/// The lines `agent-cli search` prints. When the best hit matched fewer than
-/// half the words, a first line says the hits are guesses.
 /// The lines `agent-cli search` prints, leaving out the domains in
 /// `left_out`, and the commands from those that would have been among the
 /// first `limit`. Ranked over every domain either way, so leaving some out
@@ -338,7 +336,11 @@ pub(crate) fn search_lines<'a>(
     limit: usize,
     left_out: &[&str],
 ) -> (Vec<String>, Vec<&'a Command>) {
-    let mut hits = rank(domains, query);
+    let Verdict {
+        mut hits,
+        sure,
+        outside,
+    } = verdict(domains, query);
     let missed: Vec<&Command> = hits
         .iter()
         .take(limit)
@@ -348,10 +350,37 @@ pub(crate) fn search_lines<'a>(
     hits.retain(|hit| !left_out.contains(&hit.command.path[0]));
     let mut lines: Vec<String> = setup_line(domains, query, &hits).into_iter().collect();
     lines.extend(health_line(domains, query));
-    if hits.first().is_some_and(|hit| hit.coverage < 0.5) {
+    let mut shown: Vec<&Command> = hits.iter().take(limit).map(|hit| hit.command).collect();
+    if !sure {
+        let why = outside.map_or_else(String::new, |what| {
+            format!(" ({what} is outside what agent-cli covers)")
+        });
+        let escapes: Vec<&str> = ESCAPES
+            .iter()
+            .filter(|(domain, _)| {
+                domains.iter().any(|known| known.name == *domain) && !left_out.contains(domain)
+            })
+            .map(|(_, line)| *line)
+            .collect();
+        lines.push(format!(
+            "No curated command matches {query:?}{why}; try other words, or browse: agent-cli"
+        ));
+        if !escapes.is_empty() {
+            lines.push(format!("Escape hatches: {}", escapes.join(" \u{b7} ")));
+        }
+        if !shown.is_empty() {
+            lines.push("(low-confidence closest matches, not answers:)".to_owned());
+        }
+        // A guess never leads with a change.
+        shown.sort_by_key(|command| match command.effect {
+            Effect::Read => 0,
+            Effect::Reveal | Effect::Varies | Effect::Write => 1,
+            Effect::Destructive => 2,
+        });
+    } else if hits.first().is_some_and(|hit| hit.coverage < 0.5) {
         lines.push("(no command matches most of these words; closest:)".to_owned());
     }
-    lines.extend(hits.iter().take(limit).map(|hit| hit_line(hit.command)));
+    lines.extend(shown.into_iter().map(hit_line));
     if hits.len() > limit {
         lines.push(format!(
             "({limit} of {}; --limit N for more. Details: agent-cli <domain> <resource> <verb> --help)",
@@ -458,178 +487,4 @@ pub(crate) fn hit_line(command: &Command) -> String {
         command.summary,
         command.effect.tag()
     )
-}
-
-/// A light stemmer: plurals and `-ing`/`-ed`, never below three letters.
-fn stem(word: &str) -> String {
-    for (suffix, replacement) in [
-        ("ies", "y"),
-        ("sses", "ss"),
-        ("ing", ""),
-        ("ed", ""),
-        ("es", ""),
-        ("s", ""),
-    ] {
-        if let Some(root) = word.strip_suffix(suffix)
-            && root.len() >= 3
-        {
-            return format!("{root}{replacement}");
-        }
-    }
-    word.to_owned()
-}
-
-/// Lowercase words, split on anything not alphanumeric and at camelCase humps.
-fn split_words(text: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut previous: Option<char> = None;
-    for c in text.chars() {
-        if !c.is_alphanumeric() {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-        } else {
-            if c.is_uppercase()
-                && previous.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
-                && !word.is_empty()
-            {
-                words.push(std::mem::take(&mut word));
-            }
-            word.extend(c.to_lowercase());
-        }
-        previous = Some(c);
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
-}
-
-/// How well search finds the command each labeled query names.
-#[derive(Debug)]
-pub struct Quality {
-    pub total: usize,
-    pub top1: usize,
-    pub top5: usize,
-    /// One line per query whose command was not first.
-    pub misses: Vec<String>,
-}
-
-impl Quality {
-    #[must_use]
-    pub fn top1_rate(&self) -> f64 {
-        rate(self.top1, self.total)
-    }
-
-    #[must_use]
-    pub fn top5_rate(&self) -> f64 {
-        rate(self.top5, self.total)
-    }
-}
-
-fn rate(part: usize, total: usize) -> f64 {
-    if total == 0 {
-        1.0
-    } else {
-        part as f64 / total as f64
-    }
-}
-
-#[derive(Deserialize)]
-struct Labeled {
-    #[serde(default)]
-    query: Vec<Query>,
-}
-
-#[derive(Deserialize)]
-struct Query {
-    text: String,
-    expect: String,
-}
-
-/// Runs every `[[query]] text = "…" expect = "domain resource verb"` in
-/// `labeled` against the registry. An `expect` naming no command is an error,
-/// not a miss.
-pub fn quality(domains: &[Domain], labeled: &str) -> Result<Quality> {
-    let file: Labeled =
-        toml::from_str(labeled).context("the labeled queries are not valid TOML")?;
-    let known: HashSet<String> = domains
-        .iter()
-        .flat_map(|domain| domain.commands)
-        .map(|command| command.path.join(" "))
-        .collect();
-    let mut quality = Quality {
-        total: 0,
-        top1: 0,
-        top5: 0,
-        misses: Vec::new(),
-    };
-    for query in file.query {
-        anyhow::ensure!(
-            known.contains(&query.expect),
-            "{:?} expects `{}`, which is not a command",
-            query.text,
-            query.expect
-        );
-        let ranked: Vec<String> = rank(domains, &query.text)
-            .iter()
-            .take(5)
-            .map(|hit| hit.command.path.join(" "))
-            .collect();
-        let at = ranked.iter().position(|path| *path == query.expect);
-        quality.total += 1;
-        quality.top1 += usize::from(at == Some(0));
-        quality.top5 += usize::from(at.is_some());
-        if at != Some(0) {
-            quality.misses.push(format!(
-                "{:?}: want `{}`, got [{}]",
-                query.text,
-                query.expect,
-                ranked
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-    }
-    Ok(quality)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn words_split_on_humps_and_punctuation_and_stem_lightly() {
-        assert_eq!(
-            split_words("listWorkItems, PR-42!"),
-            ["list", "work", "items", "pr", "42"]
-        );
-        assert_eq!(split_words("HTTPServer v2Api"), ["httpserver", "v2", "api"]);
-        assert_eq!(stem("queries"), "query");
-        assert_eq!(stem("running"), "runn");
-        assert_eq!(stem("pods"), "pod");
-        assert_eq!(stem("prs"), "prs", "never below three letters");
-        assert_eq!(stem("classes"), "class");
-        assert_eq!(terms("the v1.4.2 build, of 2.0?"), ["tag", "build", "tag"]);
-        assert_eq!(
-            terms("10.0.0.1 v1 1.4.2-rc1"),
-            ["10", "0", "0", "1", "v1", "1", "4", "2", "rc1"]
-        );
-    }
-
-    #[test]
-    fn an_empty_label_file_is_perfect_and_a_bad_expect_is_an_error() {
-        let quality = quality(&[], "").unwrap();
-        assert_eq!(
-            (quality.total, quality.top1_rate(), quality.top5_rate()),
-            (0, 1.0, 1.0)
-        );
-        let error =
-            super::quality(&[], "[[query]]\ntext = \"x\"\nexpect = \"a b c\"\n").unwrap_err();
-        assert!(error.to_string().contains("which is not a command"));
-    }
 }

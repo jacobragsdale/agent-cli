@@ -59,6 +59,8 @@ pub struct Config {
     /// `AGENT_CLI_*` variables, captured at load so tests need not touch the
     /// process environment.
     env: Vec<(String, String)>,
+    /// False only when a real load found no `az` profile on this machine.
+    az: bool,
 }
 
 impl Config {
@@ -67,7 +69,7 @@ impl Config {
     /// built-in config, if there is one, else an empty config.
     #[must_use]
     pub fn load() -> Self {
-        let path = default_path();
+        let path = crate::runtime::config_path();
         let named = std::env::var_os("AGENT_CLI_CONFIG").is_some_and(|path| !path.is_empty());
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => Ok(Some(text)),
@@ -83,19 +85,27 @@ impl Config {
         let env = std::env::vars()
             .filter(|(name, _)| name.starts_with("AGENT_CLI_"))
             .collect();
-        if let (Ok(None), Some(builtin)) = (&text, BUILTIN) {
-            return Self::parse("the built-in config", Some(builtin), env);
-        }
-        match text {
-            Ok(text) => Self::parse(path, text.as_deref(), env),
-            Err(error) => Self {
+        let mut config = match (text, BUILTIN) {
+            (Ok(None), Some(builtin)) => Self::parse("the built-in config", Some(builtin), env),
+            (Ok(text), _) => Self::parse(path, text.as_deref(), env),
+            (Err(error), _) => Self {
                 path,
                 found: true,
                 table: Err(Problem::plain(error)),
                 included: Vec::new(),
                 env,
+                az: true,
             },
-        }
+        };
+        config.az = crate::runtime::az_profile_here();
+        config
+    }
+
+    /// Whether `az` has a profile here, so the Azure domains work without an
+    /// `[azure]` section; true for a config made from text, as in tests.
+    #[must_use]
+    pub fn az_profile(&self) -> bool {
+        self.az
     }
 
     /// A config from text (`None` for a missing file) and a set of variables,
@@ -126,6 +136,7 @@ impl Config {
             table,
             included,
             env,
+            az: true,
         }
     }
 
@@ -577,25 +588,6 @@ fn parse_bool(raw: &str) -> Option<bool> {
         "false" | "0" | "no" => Some(false),
         _ => None,
     }
-}
-
-fn default_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("AGENT_CLI_CONFIG").filter(|path| !path.is_empty()) {
-        return PathBuf::from(path);
-    }
-    xdg_dir("XDG_CONFIG_HOME", ".config")
-        .unwrap_or_default()
-        .join("agent-cli")
-        .join("config.toml")
-}
-
-/// `$VAR` when it is an absolute path (the XDG spec says to ignore a relative
-/// one), else `~/<fallback>`.
-pub(crate) fn xdg_dir(variable: &str, fallback: &str) -> Option<PathBuf> {
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| std::env::home_dir().map(|home| home.join(fallback)))
 }
 
 #[cfg(test)]

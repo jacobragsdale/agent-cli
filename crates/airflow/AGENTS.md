@@ -52,7 +52,7 @@ A command is `<resource>/<verb>.rs`, tests beside. Copy a sibling.
 - Pages cap at `maximum_page_limit` (100); the log token is a query value.
 - 2.9 answers a refused credential with 403, logs as a Python repr
   (`text/plain`), XCom values as `str()` (`from_python`); its session
-  sign-in allows 5 per 40 s; the cookie stays in memory.
+  sign-in allows 5 per 40 s; the cookie is kept in RAM.
 
 ## Never needed
 Other crates' sources, `docs/plans/`, `docs/reference/`.

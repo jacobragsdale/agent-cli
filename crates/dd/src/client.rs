@@ -814,7 +814,7 @@ mod tests {
     }
 
     fn header(sent: &agent_cli_core::testing::Sent, name: &str) -> Option<String> {
-        let mut headers = sent.headers.iter();
+        let mut headers = sent.headers.iter().chain(&sent.secret_headers);
         headers
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
@@ -859,7 +859,7 @@ mod tests {
         assert_eq!(transport.sent().len(), 3);
     }
 
-    /// Records the headers the fake transport does not.
+    /// Records the headers, secret ones exposed, as they reach the wire.
     #[derive(Clone, Default)]
     struct Headers(std::sync::Arc<std::sync::Mutex<Vec<Seen>>>);
 
@@ -873,10 +873,17 @@ mod tests {
             _: Option<&agent_cli_core::Secret>,
             _: std::time::Duration,
         ) -> anyhow::Result<agent_cli_core::Response> {
-            self.0
-                .lock()
-                .unwrap()
-                .push((request.url.clone(), request.headers.clone()));
+            self.0.lock().unwrap().push((
+                request.url.clone(),
+                (request.headers.iter().cloned())
+                    .chain(
+                        request
+                            .secret_headers
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.expose().to_owned())),
+                    )
+                    .collect(),
+            ));
             Ok(agent_cli_core::Response {
                 status: 200,
                 body: r#"{"valid": true, "monitors": []}"#.to_owned(),

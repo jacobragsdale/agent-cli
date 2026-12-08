@@ -407,7 +407,7 @@ impl Op for Call<'_, '_> {
             Auth::Token(token) => {
                 let send = |request: Request| {
                     request
-                        .header("x-api-key", self.client.key(token)?.expose())
+                        .secret_header("x-api-key", self.client.key(token)?)
                         .perform(ctx)
                 };
                 match send(request) {
@@ -621,7 +621,7 @@ mod tests {
         assert!(sent.url.starts_with(API), "{}", sent.url);
         assert_eq!(sent.authorization, None);
         assert!(
-            sent.headers
+            sent.secret_headers
                 .iter()
                 .any(|(name, value)| name == "x-api-key" && value == TOKEN),
             "{:?}",
@@ -746,7 +746,7 @@ mod tests {
         assert_eq!(outcome.code, 0, "{outcome:?}");
         let key = |at: usize| {
             transport.sent()[at]
-                .headers
+                .secret_headers
                 .iter()
                 .find(|(name, _)| name == "x-api-key")
                 .map(|(_, value)| value.clone())

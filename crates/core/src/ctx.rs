@@ -6,9 +6,9 @@
 //! `write` the one place `--dry-run` and `--yes` are enforced, so a handler
 //! cannot forget them.
 
+use std::cell::Cell;
 use std::collections::HashMap;
-use std::io::{IsTerminal as _, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -41,6 +41,8 @@ pub struct Globals {
     /// `--timeout`; `None` is the command's own default, else [`DEFAULT_TIMEOUT`].
     pub timeout: Option<Duration>,
     pub output: Option<PathBuf>,
+    /// Where the output guard saves what it cut: the cache's `overflow`.
+    pub(crate) spill: Option<PathBuf>,
 }
 
 /// Claude Code's shell tool gives up at two minutes; this leaves room for the
@@ -67,19 +69,27 @@ pub struct Setup {
     /// `usage.jsonl`; `None` (tests, fixtures) keeps neither.
     pub state_dir: Option<PathBuf>,
     /// `secrets.toml`, where `*_kv` values are kept between runs; `None`
-    /// keeps them for this run only.
+    /// keeps them for this run only. In [`Setup::runtime_dir`].
     pub secrets: Option<PathBuf>,
+    /// The private RAM directory (`$XDG_RUNTIME_DIR/agent-cli`) where `az`
+    /// tokens and sign-in sessions are kept between runs; `None` keeps them
+    /// for this run only.
+    pub runtime_dir: Option<PathBuf>,
 }
 
 impl Setup {
     #[must_use]
     pub fn from_env() -> Self {
         let config = Config::load();
-        let state_dir = crate::config::xdg_dir("XDG_STATE_HOME", ".local/state")
+        let state_dir = crate::runtime::xdg_dir("XDG_STATE_HOME", ".local/state")
             .map(|dir| dir.join("agent-cli"));
-        // Beside the state, never beside the config: AGENT_CLI_CONFIG may
-        // name a team file in a git checkout.
-        let secrets = state_dir.as_ref().map(|dir| dir.join("secrets.toml"));
+        // In RAM, never beside the config: AGENT_CLI_CONFIG may name a team
+        // file in a git checkout.
+        let runtime_dir = crate::runtime::default_dir();
+        let secrets = runtime_dir.as_ref().map(|dir| dir.join("secrets.toml"));
+        if let (Some(state), Some(secrets)) = (&state_dir, &secrets) {
+            crate::vault::move_off_disk(&state.join("secrets.toml"), secrets);
+        }
         let setup = Self {
             config,
             transport: Box::new(Https::default()),
@@ -89,6 +99,7 @@ impl Setup {
             stdin: None,
             state_dir,
             secrets,
+            runtime_dir,
         };
         #[cfg(feature = "fixtures")]
         let setup = crate::replay::from_env(setup);
@@ -172,7 +183,7 @@ pub struct Ctx {
     transport: Box<dyn Transport>,
     env: Option<Vec<(String, String)>>,
     pub(crate) token: Option<String>,
-    stdin: Mutex<Option<String>>,
+    pub(crate) stdin: Mutex<Option<String>>,
     /// The command line as typed, for "run it again with --yes".
     command_line: String,
     plans: Mutex<Vec<Value>>,
@@ -193,11 +204,19 @@ pub struct Ctx {
     pub(crate) kept: Mutex<HashMap<String, Secret>>,
     /// `[core] proxy_password`, once resolved (`Some(None)`: there is none).
     pub(crate) proxy_password: Mutex<Option<Option<Secret>>>,
+    pub(crate) runtime_dir: Option<PathBuf>,
+    /// Why `az` handed out no token, once it said so: every later mint in
+    /// the run fails the same way without starting `az` again.
+    pub(crate) az_refused: Mutex<Option<Failure>>,
+    /// One lock per audience, held while its token is minted, so parallel
+    /// workers start one `az`, not one each.
+    pub(crate) minting: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl Ctx {
     #[must_use]
-    pub fn new(globals: Globals, setup: Setup, command_line: impl Into<String>) -> Self {
+    pub fn new(mut globals: Globals, setup: Setup, command_line: impl Into<String>) -> Self {
+        globals.spill = setup.cache_dir.as_ref().map(|dir| dir.join("overflow"));
         let mut cache = Cache::new(setup.cache_dir);
         cache.read = !globals.no_cache;
         Self {
@@ -222,6 +241,9 @@ impl Ctx {
             secrets: setup.secrets,
             kept: Mutex::new(HashMap::new()),
             proxy_password: Mutex::new(None),
+            runtime_dir: setup.runtime_dir,
+            az_refused: Mutex::new(None),
+            minting: Mutex::new(HashMap::new()),
         }
     }
 
@@ -230,14 +252,18 @@ impl Ctx {
         &self.globals
     }
 
+    /// When the command must be done: `--timeout` from the start, or, in a
+    /// doctor probe, sooner ([`probing`]).
     #[must_use]
     pub fn deadline(&self) -> Instant {
-        self.deadline
+        PROBE
+            .with(Cell::get)
+            .map_or(self.deadline, |cap| self.deadline.min(Instant::now() + cap))
     }
 
     /// What is left of `--timeout`, or exit 124 when nothing is.
     pub fn remaining(&self) -> Result<Duration> {
-        left_before(self.deadline)
+        left_before(self.deadline())
     }
 
     #[must_use]
@@ -267,112 +293,6 @@ impl Ctx {
                 .map(|(_, value)| value.clone()),
         };
         value.filter(|value| !value.trim().is_empty())
-    }
-
-    /// Long text as every command takes it: `value` as typed, stdin when it
-    /// is `-`, or the file `--{name}-file` names (`None` when neither was
-    /// given, and both is exit 2). `name` is the argument's: `description`,
-    /// `text`. Text from stdin or a file loses its `\r`s and trailing
-    /// whitespace, must hold something, and is at most `limit` bytes when
-    /// there is one: read one byte past it and no further, so a log of any
-    /// size is refused without first being held in memory.
-    /// Reads on a thread of its own, given up at the deadline: a pipe that
-    /// never closes must not outlast the command.
-    fn read_bounded(
-        &self,
-        what: &str,
-        from: &str,
-        read: impl FnOnce() -> std::io::Result<Vec<u8>> + Send + 'static,
-    ) -> Result<Vec<u8>> {
-        let (done, answer) = std::sync::mpsc::channel();
-        std::thread::spawn(move || done.send(read()));
-        match answer.recv_timeout(self.remaining()?) {
-            Ok(read) => read.map_err(|error| {
-                Failure::usage(format!("cannot read the {what} from {from}: {error}")).into()
-            }),
-            Err(_) => Err(Failure::timed_out(format!(
-                "the {what} from {from} was still open at the --timeout deadline"
-            ))
-            .hint(format!(
-                "close the pipe, or pass the {what} as a value or a file"
-            ))
-            .into()),
-        }
-    }
-
-    pub fn long_text(
-        &self,
-        name: &str,
-        value: Option<&str>,
-        file: Option<&Path>,
-        limit: Option<usize>,
-    ) -> Result<Option<LongText>> {
-        let cap = limit.map_or(u64::MAX, |limit| limit as u64 + 1);
-        let what = name.replace('-', " ");
-        let raw;
-        let (from, piped) = match (value, file) {
-            (Some(_), Some(path)) => {
-                return Err(Failure::usage(format!(
-                    "the {what} came both as a value and as the file {}",
-                    path.display()
-                ))
-                .hint(format!("pass the {what} or --{name}-file, not both"))
-                .into());
-            }
-            (None, None) => return Ok(None),
-            (Some(text), None) if text != "-" => {
-                if let Some(limit) = limit.filter(|limit| text.len() > *limit) {
-                    return Err(too_long(&what, "the command line", limit));
-                }
-                return Ok(Some(LongText {
-                    text: text.to_owned(),
-                    piped: false,
-                }));
-            }
-            (Some(_), None) => {
-                match locked(&self.stdin).take() {
-                    Some(given) => raw = given.into_bytes(),
-                    None => {
-                        let stdin = std::io::stdin();
-                        if stdin.is_terminal() {
-                            return Err(Failure::usage(format!(
-                                "`-` reads the {what} from stdin, and nothing is piped in"
-                            ))
-                            .hint(format!("pipe it in, or pass --{name}-file PATH"))
-                            .into());
-                        }
-                        raw = self.read_bounded(&what, "stdin", move || {
-                            let mut raw = Vec::new();
-                            stdin.take(cap).read_to_end(&mut raw).map(|_| raw)
-                        })?;
-                    }
-                }
-                ("stdin".to_owned(), true)
-            }
-            (None, Some(path)) => {
-                let owned = path.to_owned();
-                // A FIFO with no writer blocks in open itself.
-                raw = self.read_bounded(&what, &path.display().to_string(), move || {
-                    let mut raw = Vec::new();
-                    std::fs::File::open(owned)?
-                        .take(cap)
-                        .read_to_end(&mut raw)
-                        .map(|_| raw)
-                })?;
-                (path.display().to_string(), false)
-            }
-        };
-        // The size first: a cut at the cap can land inside a character.
-        if let Some(limit) = limit.filter(|limit| raw.len() > *limit) {
-            return Err(too_long(&what, &from, limit));
-        }
-        let raw = String::from_utf8(raw)
-            .map_err(|_| Failure::usage(format!("the {what} from {from} is not UTF-8 text")))?;
-        let text = raw.replace("\r\n", "\n").trim_end().to_owned();
-        if text.trim().is_empty() {
-            return Err(Failure::usage(format!("the {what} from {from} is empty")).into());
-        }
-        Ok(Some(LongText { text, piped }))
     }
 
     /// A line for stderr after the output, such as `[50 of 312; --limit N]`.
@@ -562,6 +482,22 @@ impl Ctx {
     }
 }
 
+thread_local! {
+    /// The most one wait may take on this thread, set by [`probing`].
+    static PROBE: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Runs `probe` with every wait it starts through `Ctx` (a request, a
+/// child process, an `az` token) cut to `cap`, so one check that hangs (a
+/// kubelogin on a device-code prompt) costs doctor `cap`, not `--timeout`.
+// ponytail: a thread the probe starts itself waits to the command's deadline.
+pub(crate) fn probing<T>(cap: Duration, probe: impl FnOnce() -> T) -> T {
+    PROBE.with(|slot| slot.set(Some(cap)));
+    let result = probe();
+    PROBE.with(|slot| slot.set(None));
+    result
+}
+
 /// `line` with `flag` added where it is still a flag: before any `--`.
 pub(crate) fn with_flag(line: &str, flag: &str) -> String {
     match line.split_once(" -- ") {
@@ -570,160 +506,8 @@ pub(crate) fn with_flag(line: &str, flag: &str) -> String {
     }
 }
 
-/// A long text past its limit, wherever it came from.
-fn too_long(what: &str, from: &str, limit: usize) -> anyhow::Error {
-    Failure::usage(format!(
-        "the {what} from {from} is more than {} KiB",
-        limit / 1024
-    ))
-    .hint("cut it to the part worth reading first, such as with `tail -200`")
-    .into()
-}
-
-/// What [`Ctx::long_text`] read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LongText {
-    pub text: String,
-    /// It came from stdin: program output, as `ado … comment -` posts it.
-    pub piped: bool,
-}
-
 /// A poisoned lock still holds a usable value; a panicked thread's half-done
 /// push is no reason to lose the rest.
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_read_that_never_ends_gives_up_at_the_deadline() {
-        let globals = crate::ctx::Globals {
-            timeout: Some(std::time::Duration::from_secs(1)),
-            ..Default::default()
-        };
-        let setup = crate::ctx::Setup::fake(crate::testing::FakeTransport::default());
-        let ctx = crate::ctx::Ctx::new(globals, setup, "agent-cli");
-        let started = std::time::Instant::now();
-        let error = ctx
-            .read_bounded("sql", "stdin", || {
-                std::thread::sleep(std::time::Duration::from_secs(10));
-                Ok(Vec::new())
-            })
-            .unwrap_err();
-        assert!(started.elapsed() < std::time::Duration::from_secs(3));
-        assert!(format!("{error:#}").contains("was still open at the --timeout deadline"));
-    }
-
-    use std::path::Path;
-
-    use crate::testing::{FakeTransport, ctx};
-    use crate::{Exit, Failure, Setup};
-
-    fn exit(error: &anyhow::Error) -> Exit {
-        error
-            .downcast_ref::<Failure>()
-            .map(|failure| failure.exit)
-            .unwrap()
-    }
-
-    #[test]
-    fn long_text_is_typed_piped_with_a_dash_or_read_from_a_file_and_capped() {
-        let piped = |text: &str| ctx(Setup::fake(FakeTransport::default()).with_stdin(text));
-        let typed = piped("");
-        let read =
-            |ctx: &super::Ctx, value, file, limit| ctx.long_text("description", value, file, limit);
-        assert_eq!(read(&typed, None, None, None).unwrap(), None);
-        let got = read(&typed, Some("  kept as typed \n"), None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (got.text.as_str(), got.piped),
-            ("  kept as typed \n", false)
-        );
-
-        let got = read(&piped("# Why\r\n\r\nBecause\r\n\n"), Some("-"), None, None)
-            .unwrap()
-            .unwrap();
-        assert_eq!((got.text.as_str(), got.piped), ("# Why\n\nBecause", true));
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("why.md");
-        std::fs::write(&path, "**Why**\n").unwrap();
-        let got = read(&typed, None, Some(&path), Some(64)).unwrap().unwrap();
-        assert_eq!((got.text.as_str(), got.piped), ("**Why**", false));
-        let big = dir.path().join("big.md");
-        std::fs::write(&big, "x".repeat(1025)).unwrap();
-
-        for (ctx, value, file, limit, said) in [
-            (
-                piped(""),
-                Some("-"),
-                None,
-                None,
-                "the description from stdin is empty",
-            ),
-            (
-                piped(&"x".repeat(1025)),
-                Some("-"),
-                None,
-                Some(1024),
-                "the description from stdin is more than 1 KiB",
-            ),
-            (
-                piped(""),
-                None,
-                Some(big.as_path()),
-                Some(1024),
-                "big.md is more than 1 KiB",
-            ),
-            (
-                piped(""),
-                Some("x"),
-                Some(path.as_path()),
-                None,
-                "both as a value and as the file",
-            ),
-            (
-                piped(""),
-                None,
-                Some(Path::new("/nonexistent/why.md")),
-                None,
-                "cannot read the description from /nonexistent/why.md",
-            ),
-        ] {
-            let error = read(&ctx, value, file, limit).unwrap_err();
-            assert_eq!(exit(&error), Exit::Usage, "{error:#}");
-            assert!(error.to_string().contains(said), "{error:#}");
-        }
-    }
-
-    #[test]
-    fn a_long_text_limit_holds_for_a_value_a_file_and_a_cut_inside_a_character() {
-        let setup = crate::ctx::Setup::fake(crate::testing::FakeTransport::default());
-        let ctx = crate::ctx::Ctx::new(crate::ctx::Globals::default(), setup, "agent-cli");
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("t.txt");
-        std::fs::write(&file, "a".repeat(10) + "\u{20ac}").unwrap();
-        let said = |result: anyhow::Result<Option<crate::ctx::LongText>>| {
-            format!("{:#}", result.unwrap_err())
-        };
-        let inline = "a".repeat(11);
-        assert!(
-            said(ctx.long_text("text", Some(&inline), None, Some(10)))
-                .contains("from the command line is more than 0 KiB")
-        );
-        assert!(
-            said(ctx.long_text("text", None, Some(&file), Some(11))).contains("is more than 0 KiB")
-        );
-        std::fs::write(&file, [b'a', 0xff]).unwrap();
-        assert!(
-            said(ctx.long_text("text", None, Some(&file), Some(10))).contains("is not UTF-8 text")
-        );
-        assert!(
-            ctx.long_text("text", Some("fits"), None, Some(10))
-                .unwrap()
-                .is_some()
-        );
-    }
 }

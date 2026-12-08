@@ -461,11 +461,19 @@ impl<'a> Client<'a> {
         }
         let form = self.v1()? && matches!(self.instance.auth, Auth::Password { .. });
         let remembered = self.remembered("session");
+        let mut kept = false;
         if form
             && self.session.borrow().is_none()
             && self.ctx.cache().get::<bool>(&remembered).is_some()
         {
-            self.sign_in_form()?;
+            // An earlier run's session, else a sign-in.
+            match self.ctx.session(&self.session_key()) {
+                Some(cookie) => {
+                    *self.session.borrow_mut() = Some(cookie);
+                    kept = true;
+                }
+                None => self.sign_in_form()?,
+            }
         }
         let mint = |fresh: bool| self.authorization(fresh);
         let basic = |_: bool| self.basic();
@@ -474,7 +482,7 @@ impl<'a> Client<'a> {
             let cookie = self.session.borrow().clone();
             request = match (cookie, form) {
                 // Masked in a --dry-run plan, as every cookie header is.
-                (Some(cookie), _) => request.header("Cookie", cookie.expose()),
+                (Some(cookie), _) => request.secret_header("Cookie", cookie),
                 (None, true) => request.auth(&basic),
                 (None, false) => request.auth(&mint),
             };
@@ -487,7 +495,16 @@ impl<'a> Client<'a> {
             }
         };
         let refusal = |error: &anyhow::Error| matches!(status_of(error), Some(401 | 403));
-        match attempt() {
+        let first = match attempt() {
+            // The kept session ended (a restart, its lifetime): sign in again.
+            Err(error) if kept && refusal(&error) => {
+                self.ctx.keep_session(&self.session_key(), None, REMEMBER);
+                self.sign_in_form()?;
+                attempt()
+            }
+            other => other,
+        };
+        match first {
             // Airflow 2 answers a refused credential with 403, as it does a
             // missing permission: only the form tells them apart. A kv
             // password Key Vault has since changed tries Basic again first,

@@ -741,3 +741,7 @@ expect = "k8s object diff"
 [[query]]
 text = "diff a custom resource between two clusters"
 expect = "k8s object diff"
+
+[[query]]
+text = "kubectl describe pod"
+expect = "k8s pod get"

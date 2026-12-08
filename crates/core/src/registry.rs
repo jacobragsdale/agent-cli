@@ -133,6 +133,7 @@ pub struct Command {
     pub run: fn(&Ctx, &ArgMatches) -> Result<Value>,
 }
 
+#[derive(Clone, Copy)]
 pub struct Domain {
     pub name: &'static str,
     /// A few words for the overview: "Azure DevOps".

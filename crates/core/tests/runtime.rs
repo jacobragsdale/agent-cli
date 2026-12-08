@@ -318,15 +318,26 @@ fn search_ranks_by_intent_and_says_when_the_best_hit_misses_most_words() {
             "--limit N for more. Details: agent-cli <domain> <resource> <verb> --help)\n"
         )
     );
-    let guess = "(no command matches most of these words; closest:)\n";
+    // Two words no command knows: a guess, said to be one, reads first.
     let partial = go(&["search", "pod", "zebra", "yak"]);
-    assert!(partial.stdout.starts_with(guess), "{}", partial.stdout);
+    assert!(
+        partial.stdout.starts_with(
+            "No curated command matches \"pod zebra yak\"; try other words, or browse: agent-cli\n\
+             (low-confidence closest matches, not answers:)\n\
+             agent-cli cluster pod list"
+        ),
+        "{}",
+        partial.stdout
+    );
     let half = go(&["search", "pod", "zebra"]);
-    assert!(!half.stdout.starts_with(guess), "{}", half.stdout);
+    assert!(!half.stdout.starts_with("No curated"), "{}", half.stdout);
+    let guess = "(no command matches most of these words; closest:)\n";
+    let weak = go(&["search", "pod", "ticket", "merge"]);
+    assert!(weak.stdout.starts_with(guess), "{}", weak.stdout);
     let none = go(&["search", "zzqx"]);
     assert_eq!(
         none.stdout,
-        "no matches for \"zzqx\"; try other words, or browse: agent-cli\n"
+        "No curated command matches \"zzqx\"; try other words, or browse: agent-cli\n"
     );
     assert_eq!(go(&["search"]).code, 2);
 }

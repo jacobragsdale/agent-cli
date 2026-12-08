@@ -1,0 +1,97 @@
+# Tasks no command does: search must answer each with "No curated command
+# matches", the escape hatches, and only then its closest guesses. Add the
+# query an agent typed when search sent it somewhere wrong with confidence;
+# a new domain that covers one moves it to its own [[query]].
+
+[[outside]]
+text = "show foobar"
+
+[[outside]]
+text = "az servicebus queue"
+
+[[outside]]
+text = "helm release list"
+
+[[outside]]
+text = "github pull request"
+
+[[outside]]
+text = "port forward pod"
+
+[[outside]]
+text = "kubectl port-forward to the api pod"
+
+[[outside]]
+text = "query azure log analytics"
+
+[[outside]]
+text = "send a slack message"
+
+[[outside]]
+text = "terraform plan"
+
+[[outside]]
+text = "create an s3 bucket"
+
+[[outside]]
+text = "aws lambda logs"
+
+[[outside]]
+text = "gcp bigquery query"
+
+[[outside]]
+text = "restart the nginx systemd service"
+
+[[outside]]
+text = "ssh into the vm"
+
+[[outside]]
+text = "mongodb collection list"
+
+[[outside]]
+text = "kafka topic list"
+
+[[outside]]
+text = "rabbitmq queue depth"
+
+[[outside]]
+text = "sentry issues"
+
+[[outside]]
+text = "pagerduty oncall schedule"
+
+[[outside]]
+text = "prometheus alert rules"
+
+[[outside]]
+text = "git rebase onto main"
+
+[[outside]]
+text = "send an email"
+
+[[outside]]
+text = "translate this text to french"
+
+[[outside]]
+text = "weather tomorrow"
+
+[[outside]]
+text = "jenkins job console output"
+
+[[outside]]
+text = "elasticsearch index list"
+
+[[outside]]
+text = "docker compose up"
+
+[[outside]]
+text = "grafana dashboard"
+
+[[outside]]
+text = "cassandra keyspace"
+
+[[outside]]
+text = "list s3 objects"
+
+[[outside]]
+text = "service bus dead letter queue"

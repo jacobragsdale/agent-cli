@@ -8,6 +8,7 @@ fn no_args_prints_the_overview_and_exits_zero() {
         .env("AGENT_CLI_CONFIG", "/nonexistent/agent-cli/config.toml")
         // Never a person's usage log or denied.json.
         .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+        .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
@@ -24,6 +25,7 @@ fn an_unknown_word_exits_two_with_the_error_on_stderr() {
         .env("AGENT_CLI_CONFIG", "/nonexistent/agent-cli/config.toml")
         // Never a person's usage log or denied.json.
         .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+        .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -67,6 +69,7 @@ fn a_signal_kills_the_child_process_and_exits_128_plus_it() {
             .env("AGENT_CLI_CONFIG", &config)
             // Never a person's usage log or denied.json.
             .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+            .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()

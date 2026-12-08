@@ -113,7 +113,7 @@ impl Client<'_> {
             .into());
         };
         let form = Request::new(Method::Query, &login)
-            .header("Cookie", cookies(&page).expose())
+            .secret_header("Cookie", cookies(&page))
             .form(vec![
                 ("username".to_owned(), username.clone()),
                 (
@@ -123,7 +123,7 @@ impl Client<'_> {
                 ("csrf_token".to_owned(), csrf),
             ])
             .keep_redirect();
-        // ponytail: the cookie stays in memory, so each command signs in, and
+        // The cookie is kept in the RAM directory (`session_key`), since
         // Flask-AppBuilder's AUTH_RATE_LIMIT allows 5 sign-ins in 40 s.
         let answer = self
             .ctx
@@ -160,8 +160,21 @@ impl Client<'_> {
             ))
             .into());
         }
-        *self.session.borrow_mut() = Some(cookies(&answer));
+        let cookie = cookies(&answer);
+        self.ctx
+            .keep_session(&self.session_key(), Some(&cookie), REMEMBER);
+        *self.session.borrow_mut() = Some(cookie);
         Ok(())
+    }
+
+    /// Where the signed-in session is kept between runs: the server and
+    /// the user it signed in.
+    pub(super) fn session_key(&self) -> String {
+        let user = match &self.instance.auth {
+            Auth::Password { username, .. } => username.as_str(),
+            _ => "",
+        };
+        format!("airflow {} {user}", self.instance.base_url)
     }
 
     /// `Bearer …`: minted once, and again after a 401.
@@ -407,6 +420,43 @@ mod tests {
         assert_eq!(sent[1].authorization, Some(basic("old-pw")));
         assert_eq!(sent[3].authorization, Some(basic("new-pw")));
         assert_eq!(sent.len(), 4, "no sign-in form");
+    }
+
+    #[test]
+    fn on_airflow_2_the_next_run_reuses_the_session_and_signs_in_again_when_it_ended() {
+        let config = "[[airflow.instance]]\nname = \"prod\"\nbase_url = \"https://airflow.contoso.example\"\n\
+                      api = \"v1\"\nusername = \"agent\"\npassword = \"agent-password\"\n";
+        let dirs = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let go = |answers: Vec<Answer>| {
+            let transport = FakeTransport::answering(answers);
+            let setup = agent_cli_core::Setup {
+                cache_dir: Some(dirs.0.path().to_owned()),
+                ..agent_cli_core::Setup::fake(transport.clone())
+            }
+            .with_config(config)
+            .with_runtime_dir(dirs.1.path());
+            let outcome =
+                agent_cli_core::testing::run(&[crate::DOMAIN], &["airflow", "dag", "list"], setup);
+            assert_eq!(outcome.code, 0, "{outcome:?}");
+            transport
+        };
+        let cookie = |sent: &Sent| {
+            sent.secret_headers
+                .iter()
+                .find(|(name, _)| name == "Cookie")
+                .map(|(_, value)| value.clone())
+        };
+        let login = "https://airflow.contoso.example/login/";
+        let first = go(vec![forbidden(), login_page(), form("/home"), dags()]);
+        assert_eq!(paths(&first), [DAGS, login, login, DAGS]);
+        let next = go(vec![dags()]);
+        assert_eq!(paths(&next), [DAGS], "no sign-in: the session was kept");
+        assert_eq!(
+            cookie(&next.sent()[0]).as_deref(),
+            Some("session=signed-in-1")
+        );
+        let ended = go(vec![forbidden(), login_page(), form("/home"), dags()]);
+        assert_eq!(paths(&ended), [DAGS, login, login, DAGS]);
     }
 
     #[test]

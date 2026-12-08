@@ -87,6 +87,7 @@ impl Live {
             .env("AGENT_CLI_CONFIG", self.dir.path().join("config.toml"))
             // Never a person's usage log or denied.json.
             .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+            .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
             .env("AGENT_CLI_TEST_AIRFLOW_PASSWORD", password)
             .output()
@@ -153,7 +154,7 @@ impl Live {
             .as_array()
             .unwrap()
             .iter()
-            .find(|check| check["check"] == "dev credential")
+            .find(|check| check["check"] == "dev access")
             .unwrap();
         let detail = credential["detail"].as_str().unwrap();
         assert!(detail.contains("signs in by"), "{detail}");

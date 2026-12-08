@@ -57,10 +57,11 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
     checks.push(
         match dd.send(ctx, None, Method::Get, dd.url(path, &query), None) {
             Ok(_) => Check::ok("connection", format!("api.{} answers", dd.site.name)),
-            // validate needs no scope, so its 403 is a key Datadog does not know.
+            // validate needs no scope, so its 403 is a key Datadog does not
+            // know: a setup problem, not a role, so it never hides dd.
             Err(error) if dd.uses_keys() && status_of(&error) == Some(403) => Check::failed(
                 "connection",
-                format!("{error:#}"),
+                "Datadog refused the API key itself (HTTP 403 from /api/v1/validate, which needs no scope)",
                 "Datadog does not know this API key: it is mistyped, revoked, or from another site's org (check [datadog] site)",
             ),
             Err(error) => Check::failed(
@@ -133,6 +134,7 @@ mod tests {
                 .starts_with("Datadog does not know this API key"),
             "{connection}"
         );
+        assert_eq!(connection.get("denied"), None, "a wrong key is not a role");
     }
 
     #[test]

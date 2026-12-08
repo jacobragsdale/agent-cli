@@ -9,6 +9,12 @@ use crate::config::Azure;
 use crate::graph::inventory;
 use crate::kv::{API_VERSION, base, get};
 
+/// `Some("<domain> not set up")` when neither `[azure]` nor an `az`
+/// profile is here, so search and the overview leave the domain out.
+fn unset(config: &Config, domain: &str) -> Option<String> {
+    (!config.has_section("azure") && !config.az_profile()).then(|| format!("{domain} not set up"))
+}
+
 /// The status line for a domain whose config is an allowlist in `[azure]`.
 fn allowlist_status(
     config: &agent_cli_core::Config,
@@ -16,6 +22,9 @@ fn allowlist_status(
     (one, many): (&str, &str),
     names: fn(&Azure) -> &[String],
 ) -> String {
+    if let Some(unset) = unset(config, domain) {
+        return unset;
+    }
     match config.section::<Azure>("azure") {
         Ok(azure) if names(&azure).is_empty() => format!("{domain} all {many}"),
         Ok(azure) if names(&azure).len() == 1 => format!("{domain} 1 {one}"),
@@ -197,6 +206,9 @@ pub(crate) fn acr_doctor(ctx: &Ctx) -> Vec<Check> {
 // ---------- aks ----------
 
 pub(crate) fn aks_status(config: &Config) -> String {
+    if let Some(unset) = unset(config, "aks") {
+        return unset;
+    }
     match config.section::<Azure>("azure") {
         Ok(_) => String::new(),
         Err(_) => "aks config broken".to_owned(),
@@ -245,6 +257,9 @@ pub(crate) fn aks_doctor(ctx: &Ctx) -> Vec<Check> {
 /// Nothing when `[azure]` parses: the subscriptions scope every Azure
 /// domain, and the overview's config line has no room to say so for one.
 pub(crate) fn arm_status(config: &Config) -> String {
+    if let Some(unset) = unset(config, "arm") {
+        return unset;
+    }
     match config.section::<Azure>("azure") {
         Ok(_) => String::new(),
         Err(_) => "arm config broken".to_owned(),
@@ -253,6 +268,9 @@ pub(crate) fn arm_status(config: &Config) -> String {
 
 /// As arm's: net reads the same subscriptions, and its doctor is arm's.
 pub(crate) fn net_status(config: &Config) -> String {
+    if let Some(unset) = unset(config, "net") {
+        return unset;
+    }
     match config.section::<Azure>("azure") {
         Ok(_) => String::new(),
         Err(_) => "net config broken".to_owned(),
@@ -357,6 +375,9 @@ pub(crate) fn aisearch_doctor(ctx: &Ctx) -> Vec<Check> {
 
 /// As arm's: the overview's config line has no room for one more allowlist.
 pub(crate) fn lake_status(config: &Config) -> String {
+    if let Some(unset) = unset(config, "lake") {
+        return unset;
+    }
     match config.section::<Azure>("azure") {
         Ok(_) => String::new(),
         Err(_) => "lake config broken".to_owned(),
@@ -434,6 +455,9 @@ pub(crate) fn lake_doctor(ctx: &Ctx) -> Vec<Check> {
 
 /// As arm's: the tenant is the login's, and nothing is configured.
 pub(crate) fn entra_status(config: &Config) -> String {
+    if let Some(unset) = unset(config, "entra") {
+        return unset;
+    }
     match config.section::<Azure>("azure") {
         Ok(_) => String::new(),
         Err(_) => "entra config broken".to_owned(),

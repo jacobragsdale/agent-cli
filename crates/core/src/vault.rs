@@ -1,6 +1,7 @@
 //! `KEY_kv = "VAULT/SECRET"`: a shared login kept in Key Vault, read with
 //! the person's own `az` login and kept in `secrets.toml` in agent-cli's
-//! state directory (never beside a config, which may sit in a checkout).
+//! private RAM directory (never on disk, never beside a config, which may
+//! sit in a checkout): gone at reboot, read again on first use after it.
 //!
 //! A team rotates one password in one vault instead of asking everyone to
 //! edit their file. Reading Key Vault costs an `az` token and a request, so
@@ -9,6 +10,7 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::Result;
 use serde_json::json;
@@ -183,18 +185,35 @@ pub(crate) fn kept(ctx: &Ctx, reference: &str) -> Option<Secret> {
     Some(stored)
 }
 
+/// One read-modify-write of `secrets.toml` at a time in this process.
+static KEEPING: Mutex<()> = Mutex::new(());
+
 /// Keeps `value` for `reference`, in this run and in `secrets.toml`.
 pub(crate) fn keep(ctx: &Ctx, reference: &str, value: &Secret) -> Result<()> {
     locked(&ctx.kept).insert(reference.to_owned(), value.clone());
     let Some(path) = ctx.secrets.as_deref() else {
         return Ok(());
     };
+    let _keeping = locked(&KEEPING);
     let mut table = load(path);
     table.insert(
         reference.to_owned(),
         Value::String(value.expose().to_owned()),
     );
     store(path, &table)
+}
+
+/// Moves a `secrets.toml` an older release left on disk (`old`) into RAM
+/// (`new`), unless RAM already has one, and deletes it either way: every
+/// value in it can be read from Key Vault again.
+pub(crate) fn move_off_disk(old: &Path, new: &Path) {
+    if !old.is_file() || old == new {
+        return;
+    }
+    if !new.exists() {
+        let _ = store(new, &load(old));
+    }
+    let _ = std::fs::remove_file(old);
 }
 
 /// `secrets.toml` as a table; a missing or broken file is empty, since
@@ -356,6 +375,30 @@ fn kv_keys(config: &Config) -> Vec<(String, String, String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_secrets_file_left_on_disk_moves_to_ram_and_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (old, new) = (
+            dir.path().join("state/secrets.toml"),
+            dir.path().join("run/secrets.toml"),
+        );
+        let mut table = Table::new();
+        table.insert("kv-contoso/a".into(), Value::String("one".into()));
+        store(&old, &table).unwrap();
+        move_off_disk(&old, &new);
+        assert!(!old.exists());
+        assert_eq!(load(&new)["kv-contoso/a"].as_str(), Some("one"));
+        table.insert("kv-contoso/a".into(), Value::String("stale".into()));
+        store(&old, &table).unwrap();
+        move_off_disk(&old, &new);
+        assert!(!old.exists());
+        assert_eq!(
+            load(&new)["kv-contoso/a"].as_str(),
+            Some("one"),
+            "RAM's copy wins"
+        );
+    }
 
     #[test]
     fn a_reference_is_a_vault_name_and_a_secret_name() {

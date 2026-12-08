@@ -1,6 +1,6 @@
 //! The overview's line for k8s, and `agent-cli doctor k8s`.
 
-use agent_cli_core::{Check, Config, Ctx};
+use agent_cli_core::{Check, Config, Ctx, Exit, Failure};
 use serde_json::Value;
 
 use crate::kubectl::{Target, finished, program, scopes};
@@ -71,8 +71,12 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
                 Ok(_) => Check::ok(check, format!("{} answered in {} ms", target.context, started.elapsed().as_millis())),
                 Err(error) => {
                     let said = format!("{error:#}");
-                    let hint = if said.contains("Forbidden") {
-                        "RBAC: this login may not list pods here; ask for a role, or narrow the scope's namespaces"
+                    if said.contains("Forbidden") {
+                        return Check::failed(check, said, "RBAC: this login may not list pods here; ask for a role, or narrow the scope's namespaces").denied();
+                    }
+                    let silent = error.downcast_ref::<Failure>().is_some_and(|failure| failure.exit == Exit::TimedOut);
+                    let hint = if silent {
+                        "kubectl gave no answer: kubelogin may be waiting on a device-code sign-in. agent-cli aks cluster connect NAME converts the kubeconfig to the az login"
                     } else {
                         "agent-cli aks cluster connect NAME refreshes the kubeconfig"
                     };

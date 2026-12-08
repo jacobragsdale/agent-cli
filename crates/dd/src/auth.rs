@@ -166,8 +166,8 @@ impl Call<'_> {
                 request.auth(&mint).perform(ctx)
             }
             Resolved::Keys(api_key, app_key) => request
-                .header("DD-API-KEY", api_key.expose())
-                .header("DD-APPLICATION-KEY", app_key.expose())
+                .secret_header("DD-API-KEY", api_key.clone())
+                .secret_header("DD-APPLICATION-KEY", app_key.clone())
                 .perform(ctx),
         }
     }

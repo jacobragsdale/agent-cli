@@ -187,11 +187,12 @@ fn dispatch(
         if let Some(error) = search::health_question(domains, words) {
             return Err(error);
         }
-        let names = domains
+        let shown = visible(domains, &setup, None);
+        let names = shown
             .iter()
             .map(|domain| domain.name)
             .chain(["search", "doctor", "config", "usage"]);
-        return Err(unknown("domain", first, "", names, domains, words, None));
+        return Err(unknown("domain", first, "", names, &shown, words, None));
     };
     if let Some(flag) = words[1..words.len().min(3)]
         .iter()
@@ -224,8 +225,9 @@ fn dispatch(
             .collect();
         resources.dedup();
         let scope = format!(" in {}", domain.name);
+        let shown = visible(domains, &setup, Some(domain.name));
         return Err(unknown(
-            "resource", resource, &scope, resources, domains, words, None,
+            "resource", resource, &scope, resources, &shown, words, None,
         ));
     }
     run.path.push(members[0].path[1]);
@@ -243,7 +245,8 @@ fn dispatch(
             .find(|command| command.path[2] == "get")
             .filter(|_| looks_like_id(verb))
             .and_then(|get| Some((*get, get_line(get, verb)?)));
-        return Err(unknown("verb", verb, &scope, verbs, domains, words, get));
+        let shown = visible(domains, &setup, Some(domain.name));
+        return Err(unknown("verb", verb, &scope, verbs, &shown, words, get));
     };
     run.path = command.path.to_vec();
     if globals.help {
@@ -402,6 +405,19 @@ fn get_line(get: &Command, id: &str) -> Option<String> {
     Some(search::hit_line(get).replacen(&format!("<{}>", first.get_id()), &shell_quote(id), 1))
 }
 
+/// The domains a mistyped command may point to: not those hidden here (not
+/// set up, or denied), but `typed` always, since it was asked for.
+fn visible(domains: &[Domain], setup: &Setup, typed: Option<&str>) -> Vec<Domain> {
+    let hidden = hidden::hidden(domains, &setup.config, setup.state_dir.as_deref());
+    domains
+        .iter()
+        .filter(|domain| {
+            Some(domain.name) == typed || !hidden.iter().any(|(name, _)| *name == domain.name)
+        })
+        .copied()
+        .collect()
+}
+
 /// An unknown word: the close names, and the closest commands by search,
 /// reads before changes (a failed lookup is rarely a request to delete
 /// something). `first`, when given, leads the list.
@@ -500,14 +516,7 @@ fn search_builtin(
         hidden.iter().map(|(name, _)| *name).collect()
     };
     let (lines, missed) = search::search_lines(domains, &query, limit, &left_out);
-    if lines.is_empty() {
-        writeln!(
-            out,
-            "no matches for {query:?}; try other words, or browse: agent-cli"
-        )?;
-    } else {
-        writeln!(out, "{}", lines.join("\n"))?;
-    }
+    writeln!(out, "{}", lines.join("\n"))?;
     if !missed.is_empty() {
         let mut names: Vec<&str> = Vec::new();
         for command in &missed {
@@ -587,6 +596,32 @@ pub(crate) fn shell_words(line: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mistyped_command_points_only_at_domains_set_up_here() {
+        let hidden = |name| Domain {
+            name,
+            summary: "",
+            commands: &[],
+            synonyms: &[],
+            status: |_| "not set up".to_owned(),
+            doctor: |_| Vec::new(),
+        };
+        let shown = Domain {
+            status: |_| String::new(),
+            ..hidden("ado")
+        };
+        let domains = [hidden("k8s"), shown, hidden("sql")];
+        let setup = Setup::fake(crate::testing::FakeTransport::default());
+        let names = |typed| -> Vec<&str> {
+            visible(&domains, &setup, typed)
+                .iter()
+                .map(|domain| domain.name)
+                .collect()
+        };
+        assert_eq!(names(None), ["ado"]);
+        assert_eq!(names(Some("sql")), ["ado", "sql"], "the one typed stays");
+    }
 
     fn strings(words: &[&str]) -> Vec<String> {
         words.iter().map(|word| (*word).to_owned()).collect()

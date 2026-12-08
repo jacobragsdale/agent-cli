@@ -173,6 +173,7 @@ impl Live {
             .env("AGENT_CLI_CONFIG", &self.config)
             // Never a person's usage log or denied.json.
             .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+            .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
             .output()
             .unwrap();
         Ran {

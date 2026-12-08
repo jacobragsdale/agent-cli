@@ -16,14 +16,17 @@ use crate::ctx::{Ctx, Globals, Setup, locked};
 use crate::dispatch::run_with;
 use crate::handshake::{Handshake, Peer};
 use crate::http::{Body, Method, Request, Response, Transport};
+use crate::quality::quality;
 use crate::registry::Domain;
-use crate::search::quality;
 use crate::secret::Secret;
 
 /// Search must put the labeled command first this often...
 pub const TOP1_GATE: f64 = 0.80;
 /// ...and in the top five this often.
 pub const TOP5_GATE: f64 = 0.95;
+/// At most this share of answerable queries may be called unanswerable
+/// ("no curated command"), while every `[[outside]]` query must be.
+pub const UNSURE_GATE: f64 = 0.03;
 
 /// One recorded answer.
 #[derive(Clone, Debug)]
@@ -219,6 +222,7 @@ impl Setup {
             stdin: Some(String::new()),
             state_dir: None,
             secrets: None,
+            runtime_dir: None,
         }
     }
 
@@ -233,6 +237,13 @@ impl Setup {
     #[must_use]
     pub fn with_secrets(mut self, path: &std::path::Path) -> Self {
         self.secrets = Some(path.to_owned());
+        self
+    }
+
+    /// Keeps `az` tokens and sign-in sessions in `dir` (a temporary one).
+    #[must_use]
+    pub fn with_runtime_dir(mut self, dir: &std::path::Path) -> Self {
+        self.runtime_dir = Some(dir.to_owned());
         self
     }
 
@@ -409,7 +420,9 @@ pub fn assert_dry_run(domains: &[Domain], argv: &[&str], answers: Vec<Answer>) -
 }
 
 /// Runs the labeled queries in `labeled` (TOML `[[query]] text expect`) and
-/// asserts search meets [`TOP1_GATE`] and [`TOP5_GATE`]. No queries passes.
+/// asserts search meets [`TOP1_GATE`] and [`TOP5_GATE`], says "no curated
+/// command" for every `[[outside]] text` and for at most [`UNSURE_GATE`] of
+/// the rest. No queries passes.
 ///
 /// # Panics
 /// When the file is invalid, names an unknown command, or search falls short.
@@ -424,11 +437,34 @@ pub fn assert_search_quality(domains: &[Domain], labeled: &str) {
         quality.total,
         quality.top5_rate()
     );
+    eprintln!(
+        "search: {}/{} outside queries answered as such, {}/{} answerable ones called unanswerable",
+        quality.outside - quality.outside_misses.len(),
+        quality.outside,
+        quality.unsure.len(),
+        quality.total
+    );
+    for query in &quality.unsure {
+        eprintln!("  unsure {query:?}");
+    }
     for miss in &quality.misses {
         eprintln!("  miss {miss}");
+    }
+    for miss in &quality.outside_misses {
+        eprintln!("  outside {miss}");
     }
     assert!(
         quality.top1_rate() >= TOP1_GATE && quality.top5_rate() >= TOP5_GATE,
         "search is below the gates (top-1 {TOP1_GATE}, top-5 {TOP5_GATE}); misses above"
+    );
+    assert!(
+        quality.outside_misses.is_empty(),
+        "search was sure of a command for a task none does; `outside` lines above"
+    );
+    assert!(
+        quality.unsure_rate() <= UNSURE_GATE,
+        "search called {} of {} answerable queries unanswerable (gate {UNSURE_GATE})",
+        quality.unsure.len(),
+        quality.total
     );
 }

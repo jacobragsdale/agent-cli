@@ -9,8 +9,11 @@ use anyhow::Result;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
+
 use crate::config::Config;
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, locked, probing};
 use crate::dispatch::unknown;
 use crate::error::{Exit, Failure};
 use crate::hidden;
@@ -89,7 +92,7 @@ pub(crate) fn builtin(
         )?;
         return Ok(Exit::Ok);
     }
-    let selected: Vec<&Domain> = match args {
+    let mut selected: Vec<&Domain> = match args {
         [] => domains.iter().collect(),
         [name] => match domains.iter().find(|domain| domain.name == name) {
             Some(domain) => vec![domain],
@@ -105,37 +108,12 @@ pub(crate) fn builtin(
         rows.push(row);
     }
     let named = !args.is_empty();
+    // http's rows say whether TLS is intercepted, which explains most of
+    // the failures after it: they go first.
+    selected.sort_by_key(|domain| domain.name != "http");
     let mut checked = Vec::new();
-    for domain in selected {
-        let mut checks = (domain.doctor)(ctx);
-        // A domain's doctor checks nothing until its section is there. Not
-        // set up fails only a doctor that was asked for that domain.
-        if checks.is_empty() {
-            rows.push(json!({
-                "domain": domain.name,
-                "check": "config",
-                "ok": !named,
-                "detail": "not set up",
-                "hint": format!("agent-cli config example {}", domain.name),
-            }));
-        }
-        for check in &mut checks {
-            check.denied |= !check.ok && check.detail.contains(" answered 403");
-        }
-        checked.push((domain.name, hidden::denied_detail(&checks)));
-        for check in checks {
-            let mut row = json!({
-                "domain": domain.name,
-                "check": check.check,
-                "ok": check.ok,
-                "detail": check.detail,
-                "hint": check.hint,
-            });
-            if check.denied {
-                row["denied"] = json!(true);
-            }
-            rows.push(row);
-        }
+    for (domain, checks) in selected.iter().zip(probe_all(ctx, &selected)) {
+        rows.extend(domain_rows(domain, checks, named, &mut checked));
     }
     if let Some(dir) = ctx.state_dir.as_deref() {
         hidden::record(dir, &checked);
@@ -150,6 +128,80 @@ pub(crate) fn builtin(
         tty,
     )?;
     Ok(if failed { Exit::Failed } else { Exit::Ok })
+}
+
+/// How many domains doctor checks at once.
+const WORKERS: usize = 4;
+/// The most one wait in a domain's checks may take: a request, an `az`
+/// token, a kubectl. A hang (kubelogin on a device-code prompt) then costs
+/// this, and the other domains still get their turn.
+const PROBE_CAP: Duration = Duration::from_secs(8);
+
+/// Each domain's checks, `WORKERS` at a time, in the order given.
+fn probe_all(ctx: &Ctx, domains: &[&Domain]) -> Vec<Vec<Check>> {
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Vec<Check>>>> = Mutex::new(vec![None; domains.len()]);
+    let work = || {
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(domain) = domains.get(index) else {
+                break;
+            };
+            let checks = probing(PROBE_CAP, || (domain.doctor)(ctx));
+            locked(&results)[index] = Some(checks);
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..WORKERS.min(domains.len()) {
+            scope.spawn(work);
+        }
+        work();
+    });
+    results
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect()
+}
+
+/// One domain's rows: its checks, or "not set up" when it has none (which
+/// fails only a doctor asked for that domain). Records whether a 403 shut
+/// it out.
+fn domain_rows(
+    domain: &Domain,
+    mut checks: Vec<Check>,
+    named: bool,
+    checked: &mut Vec<(&'static str, Option<String>)>,
+) -> Vec<Value> {
+    let mut rows = Vec::new();
+    if checks.is_empty() {
+        rows.push(json!({
+            "domain": domain.name,
+            "check": "config",
+            "ok": !named,
+            "detail": "not set up",
+            "hint": format!("agent-cli config example {}", domain.name),
+        }));
+    }
+    for check in &mut checks {
+        check.denied |= !check.ok && check.detail.contains(" answered 403");
+    }
+    checked.push((domain.name, hidden::denied_detail(&checks)));
+    for check in checks {
+        let mut row = json!({
+            "domain": domain.name,
+            "check": check.check,
+            "ok": check.ok,
+            "detail": check.detail,
+            "hint": check.hint,
+        });
+        if check.denied {
+            row["denied"] = json!(true);
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 /// The config file's row, naming the build too: is the binary current?
@@ -251,6 +303,59 @@ mod tests {
     use super::*;
     use crate::ctx::Setup;
     use crate::testing::{Answer, FakeTransport, ctx};
+
+    fn domain(name: &'static str, doctor: fn(&Ctx) -> Vec<Check>) -> Domain {
+        Domain {
+            name,
+            summary: "",
+            commands: &[],
+            synonyms: &[],
+            status: |_| String::new(),
+            doctor,
+        }
+    }
+
+    #[test]
+    fn domains_are_checked_side_by_side_and_print_in_order_http_first() {
+        let slow = |_: &Ctx| {
+            std::thread::sleep(Duration::from_millis(300));
+            vec![Check::ok("connection", "slow")]
+        };
+        let domains = [
+            domain("a", slow),
+            domain("b", slow),
+            domain("c", |_| Vec::new()),
+            domain("http", |_| vec![Check::ok("tls", "not intercepted")]),
+            domain("e", slow),
+            domain("f", slow),
+        ];
+        let ctx = ctx(Setup::fake(FakeTransport::default()));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let started = std::time::Instant::now();
+        builtin(&domains, &[], &ctx, &mut out, &mut err, false).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(1000),
+            "four at a time"
+        );
+        let rows: Vec<Value> = serde_json::from_slice(&out).unwrap();
+        let order: Vec<&str> = rows
+            .iter()
+            .filter_map(|row| row["domain"].as_str())
+            .collect();
+        assert_eq!(order, ["core", "http", "a", "b", "c", "e", "f"]);
+        assert_eq!(rows[4]["detail"], "not set up");
+    }
+
+    #[test]
+    fn a_probe_waits_no_longer_than_its_cap() {
+        let ctx = ctx(Setup::fake(FakeTransport::default()));
+        let left = probing(Duration::from_millis(50), || ctx.remaining().unwrap());
+        assert!(left <= Duration::from_millis(50), "{left:?}");
+        assert!(
+            ctx.remaining().unwrap() > Duration::from_secs(10),
+            "only inside it"
+        );
+    }
 
     #[test]
     fn a_version_is_newer_by_its_numbers_not_its_text() {

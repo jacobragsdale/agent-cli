@@ -10,6 +10,7 @@ fn agent_cli(config: &str, args: &[&str], envs: &[(&str, &str)]) -> Output {
         .env("AGENT_CLI_CONFIG", config)
         // Never a person's usage log or denied.json.
         .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+        .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
         .envs(envs.iter().copied())
         .output()
         .unwrap()
@@ -107,6 +108,7 @@ fn mssql_select_one_through_the_binary_and_sql_from_stdin() {
         .env("AGENT_CLI_CONFIG", test_config())
         // Never a person's usage log or denied.json.
         .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+        .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -159,6 +161,7 @@ fn stop_midway(
         .env("AGENT_CLI_CONFIG", config)
         // Never a person's usage log or denied.json.
         .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+        .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

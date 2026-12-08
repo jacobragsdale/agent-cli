@@ -24,24 +24,30 @@ mod http;
 mod https;
 mod layers;
 mod leaf;
+mod long_text;
 mod output;
 mod pick;
 mod policy;
 mod process;
 mod proxy;
+mod quality;
 mod registry;
 #[cfg(feature = "fixtures")]
 mod replay;
+mod runtime;
 mod said;
 mod search;
 mod secret;
+mod spill;
 mod stop;
 pub mod testing;
 mod throttle;
 mod tls;
 mod usage;
 mod vault;
+mod verdict;
 mod when;
+mod words;
 
 pub use anyhow;
 pub use clap;
@@ -52,7 +58,7 @@ pub use base_url::{check_base_url, same_origin};
 pub use cache::Cache;
 pub use config::Config;
 pub use credential::Credential;
-pub use ctx::{Ctx, DEFAULT_TIMEOUT, Globals, LongText, Op, Setup};
+pub use ctx::{Ctx, DEFAULT_TIMEOUT, Globals, Op, Setup};
 pub use diff::{Change, Diff, DiffArgs, Rules, Side, diff, scoped};
 pub use discover::command_help;
 pub use dispatch::{run, run_with};
@@ -64,10 +70,12 @@ pub use http::{
     percent_encode,
 };
 pub use https::Https;
+pub use long_text::LongText;
 pub use pick::pick;
 pub use policy::Policy;
 pub use process::{Output, run_until};
 pub use proxy::Via;
+pub use quality::{Quality, quality};
 pub use registry::{
     BUILTINS, Command, Domain, Effect, GLOBAL_FLAGS, SHARED_WORDS, SYNONYM_FLAGS, VERBS,
     check_layout, check_registry,
@@ -75,7 +83,6 @@ pub use registry::{
 #[doc(hidden)]
 pub use registry::{args_of, invoke, returns_of};
 pub use said::failure_message;
-pub use search::{Quality, quality};
 pub use secret::{Secret, redact, redact_value, sensitive_key};
 pub use stop::{OnStop, on_stop};
 pub use tls::{Tls, untrusted_hint};

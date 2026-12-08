@@ -3,8 +3,9 @@
 //! Ported from api-cli's runtime, where trials showed the savings: field
 //! selection first (`--fields`), then nulls and empties dropped, compact JSON
 //! when piped. A payload over 12 KB is cut structurally so what prints is
-//! still valid JSON, and the whole of it is saved to a temp file that stderr
-//! names along with the fields worth selecting.
+//! still valid JSON, and the whole of it, secrets masked, is saved to a file
+//! ([`crate::spill`]) that stderr names along with the fields worth
+//! selecting. `--fields` narrows what prints, and the guard still holds.
 
 use std::io::Write;
 use std::path::Path;
@@ -74,14 +75,15 @@ pub(crate) fn emit(
     // where a pipe is, and only then pretty-printed.
     let text = value.to_string();
     // --reveal asked for the value on stdout; a spill file would leave it on disk.
-    if globals.raw || globals.reveal || globals.fields.is_some() || text.len() <= GUARD {
+    if globals.raw || globals.reveal || text.len() <= GUARD {
         writeln!(out, "{}", dumps(&value, tty))?;
         return Ok(());
     }
+    let spill = globals.spill.as_deref();
     if value.get("text").is_some_and(Value::is_string) {
-        return guard_text(value, &text, keep_tail, out, err, tty);
+        return guard_text(value, &text, keep_tail, spill, (out, err), tty);
     }
-    guard_list(&value, &text, out, err, tty)
+    guard_list(&value, &text, spill, (out, err), tty)
 }
 
 pub(crate) fn dumps(value: &Value, pretty: bool) -> String {
@@ -227,28 +229,18 @@ fn biggest_list<'a>(value: &'a Value, path: &[Step]) -> Option<(Vec<Step>, &'a V
         .max_by_key(|(_, items)| serde_json::to_string(items).map_or(0, |text| text.len()))
 }
 
-fn save_temp(content: &str, suffix: &str) -> Result<String> {
-    let file = tempfile::Builder::new()
-        .prefix("agent-cli-")
-        .suffix(suffix)
-        .tempfile()
-        .context("cannot create a temp file for the full output")?;
-    let (mut file, path) = file.keep().context("cannot keep the temp file")?;
-    file.write_all(content.as_bytes())?;
-    Ok(path.display().to_string())
-}
-
 /// Keeps a prefix of the largest list, prints valid JSON, and says where the
 /// rest is.
 fn guard_list(
     value: &Value,
     text: &str,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
+    spill: Option<&Path>,
+    (out, err): (&mut dyn Write, &mut dyn Write),
     tty: bool,
 ) -> Result<()> {
     // The answer is worth more than the copy: print it cut either way.
-    let saved = save_temp(text, ".json").unwrap_or_else(|error| format!("not saved ({error:#})"));
+    let saved = crate::spill::save(spill, text, ".json")
+        .unwrap_or_else(|error| format!("not saved ({error:#})"));
     let found = biggest_list(value, &[]).filter(|(_, items)| !items.is_empty());
     let Some((at, items)) = found else {
         let mut shown = value.clone();
@@ -389,8 +381,10 @@ fn cut_strings(value: &mut Value) -> Vec<String> {
         }
     }
     let mut cut = Vec::new();
+    // Measured once and kept by each cut's difference, not reprinted per cut.
+    let mut size = value.to_string().len();
+    let printed = |text: &str| Value::String(text.to_owned()).to_string().len();
     loop {
-        let size = value.to_string().len();
         let mut best = None;
         longest(value, &mut Vec::new(), &mut best);
         // A short string is not where the bytes are.
@@ -415,8 +409,10 @@ fn cut_strings(value: &mut Value) -> Vec<String> {
         if end + 3 >= len {
             return cut;
         }
+        let before = printed(text);
         text.truncate(end);
         text.push('…');
+        size = size - before + printed(text);
         let name: Vec<&str> = (at.iter())
             .filter_map(|step| match step {
                 Step::Key(key) => Some(key.as_str()),
@@ -436,12 +432,13 @@ fn guard_text(
     mut value: Value,
     text: &str,
     keep_tail: bool,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
+    spill: Option<&Path>,
+    (out, err): (&mut dyn Write, &mut dyn Write),
     tty: bool,
 ) -> Result<()> {
     let full = value["text"].as_str().unwrap_or_default().to_owned();
-    let saved = save_temp(&full, ".txt").unwrap_or_else(|error| format!("not saved ({error:#})"));
+    let saved = crate::spill::save(spill, &full, ".txt")
+        .unwrap_or_else(|error| format!("not saved ({error:#})"));
     let overhead =
         text.len() - Value::String(full.clone()).to_string().len() + r#","truncated":true"#.len();
     let mut budget = GUARD.saturating_sub(overhead);
@@ -616,9 +613,23 @@ mod tests {
         assert!(err.is_empty(), "no spill note: {err}");
     }
 
+    #[test]
+    fn fields_narrow_the_answer_and_the_guard_still_holds() {
+        let rows: Vec<Value> = (0..2000)
+            .map(|at| json!({"id": at, "description": format!("row {at} ").repeat(10)}))
+            .collect();
+        let (out, err) = run(Value::Array(rows), &fields("id,description"), false);
+        assert!(out.len() <= GUARD + 1, "{}", out.len());
+        assert!(err.contains("[truncated the list: showing"), "{err}");
+    }
+
     fn run(value: Value, globals: &Globals, keep_tail: bool) -> (String, String) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        emit(value, globals, keep_tail, &mut out, &mut err, false).unwrap();
+        // Spill files go to the tests' own directory (pruned after a day),
+        // never the real cache.
+        let mut globals = globals.clone();
+        globals.spill = Some(std::env::temp_dir().join("agent-cli-test-overflow"));
+        emit(value, &globals, keep_tail, &mut out, &mut err, false).unwrap();
         (
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),

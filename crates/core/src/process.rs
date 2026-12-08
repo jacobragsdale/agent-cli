@@ -9,6 +9,9 @@
 
 use std::io::Read;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,14 +57,21 @@ pub fn run_until(mut command: Command, deadline: Instant) -> Result<Output> {
     let _stop = crate::stop::on_stop(format!("{program} (pid {leader})"), move || {
         kill_group(leader);
     });
-    let stdout = drain(child.stdout.take());
-    let stderr = drain(child.stderr.take());
+    let over = Arc::new(AtomicBool::new(false));
+    let stdout = drain(child.stdout.take(), &over);
+    let stderr = drain(child.stderr.take(), &over);
     let status = loop {
         if let Some(status) = child
             .try_wait()
             .with_context(|| format!("{program} could not be waited for"))?
         {
             break status;
+        }
+        if over.load(Ordering::Relaxed) {
+            kill_group(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(too_much(&program));
         }
         if Instant::now() >= deadline {
             kill_group(child.id());
@@ -83,13 +93,36 @@ pub fn run_until(mut command: Command, deadline: Instant) -> Result<Output> {
         thread::sleep(Duration::from_millis(10));
     };
     // What the child left running in its group (`cmd &`) holds the pipes
-    // open for as long as it runs; the child is done, so that goes too.
-    kill_group(child.id());
+    // open for as long as it runs; the child is done, so that goes too, but
+    // only then: a clean exit closes them, and costs no `kill` process.
+    let out_text = stdout.recv_timeout(LINGER).ok();
+    let err_text = stderr.recv_timeout(LINGER).ok();
+    // The cut pipe can end the child (SIGPIPE) before the loop saw it.
+    if over.load(Ordering::Relaxed) {
+        kill_group(child.id());
+        return Err(too_much(&program));
+    }
+    if out_text.is_none() || err_text.is_none() {
+        kill_group(child.id());
+    }
+    // A grandchild that left the group may hold a pipe past the kill: what
+    // it printed is waited for no longer than the deadline.
+    let rest = |pipe: &Receiver<String>| {
+        pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_default()
+    };
     Ok(Output {
         status,
-        stdout: stdout.join().unwrap_or_default(),
-        stderr: stderr.join().unwrap_or_default(),
+        stdout: out_text.unwrap_or_else(|| rest(&stdout)),
+        stderr: err_text.unwrap_or_else(|| rest(&stderr)),
     })
+}
+
+fn too_much(program: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{program} printed more than {} MiB and was stopped",
+        PIPE_LIMIT >> 20
+    )
 }
 
 /// Kills the process group the child leads (it was started as its leader).
@@ -143,15 +176,30 @@ fn found(command: &mut Command) {
     *command = wrapped;
 }
 
-/// Reads one pipe to its end on a thread of its own.
-fn drain(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String> {
+/// The most one pipe is read: as much as an HTTP body may be. A child that
+/// prints more is stopped rather than filling memory.
+const PIPE_LIMIT: usize = 64 << 20;
+/// How long a finished child's pipes may stay open before what it left
+/// running in its group is killed.
+const LINGER: Duration = Duration::from_millis(100);
+
+/// Reads one pipe to its end (or [`PIPE_LIMIT`], raising `over`) on a
+/// thread of its own; the text arrives on the receiver when it closes.
+fn drain(pipe: Option<impl Read + Send + 'static>, over: &Arc<AtomicBool>) -> Receiver<String> {
+    let (done, text) = mpsc::channel();
+    let over = Arc::clone(over);
     thread::spawn(move || {
         let mut bytes = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut bytes);
+        if let Some(pipe) = pipe {
+            let _ = pipe.take(PIPE_LIMIT as u64 + 1).read_to_end(&mut bytes);
         }
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
+        if bytes.len() > PIPE_LIMIT {
+            over.store(true, Ordering::Relaxed);
+            bytes.truncate(PIPE_LIMIT);
+        }
+        let _ = done.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    text
 }
 
 /// A child process is an op: `ctx.read(Command::new("kubectl")...)` for a
@@ -215,6 +263,22 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_child_that_prints_without_end_is_stopped_at_the_limit() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec yes agent-cli"]);
+        let started = Instant::now();
+        let Err(error) = run_until(command, Instant::now() + Duration::from_secs(60)) else {
+            panic!("64 MiB and more came back whole");
+        };
+        assert!(
+            error.to_string().contains("printed more than 64 MiB"),
+            "{error:#}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

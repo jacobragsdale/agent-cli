@@ -49,6 +49,7 @@ impl Live {
             .args(args)
             .env("AGENT_CLI_CONFIG", self.dir.path().join(config))
             .env("XDG_STATE_HOME", "/nonexistent/agent-cli-state")
+            .env("AGENT_CLI_RUNTIME_DIR", "/nonexistent/agent-cli-run")
             .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
             .env_remove("HTTPS_PROXY")
             .env_remove("HTTP_PROXY")

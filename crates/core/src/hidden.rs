@@ -77,12 +77,27 @@ pub(crate) fn overview(domains: &[Domain], config: &Config, hidden: &[(&str, Why
     )
 }
 
-/// Rows that only say a domain is configured and signed in: they pass for a
-/// person whose login has no role, so they do not count against denied.
+/// Rows that only say a domain is configured, signed in or up: they pass
+/// for a person whose login has no role (an `az` token, entra's token
+/// claims, a Resource Graph inventory, a server's public version or
+/// health), so they do not count against denied.
 fn is_setup_check(name: &str) -> bool {
-    ["config", "credential", "az login", "kubectl", "kubelogin"].contains(&name)
-        || name.ends_with(" token")
-        || name.ends_with(" credential")
+    [
+        "config",
+        "credential",
+        "az login",
+        "claims",
+        "inventory",
+        "kubectl",
+        "kubelogin",
+        "oracle client",
+        "pup",
+        "server",
+    ]
+    .contains(&name)
+        || [" token", " credential", " server", " health"]
+            .iter()
+            .any(|end| name.ends_with(end))
 }
 
 /// A domain doctor found refused: a denied check, and nothing beyond the
@@ -146,10 +161,22 @@ mod tests {
         assert!(denied_detail(&denied).unwrap().contains("403"));
         let partly = [
             Check::ok("az login", "me"),
-            Check::ok("inventory", "2"),
-            refused,
+            Check::ok("vault kv-contoso-dev", "ok"),
+            refused.clone(),
         ];
         assert_eq!(denied_detail(&partly), None);
+        // Listed by Resource Graph, refused by the vault: still denied.
+        let listed = [Check::ok("inventory", "2 vaults in reach"), refused.clone()];
+        assert!(denied_detail(&listed).is_some());
+        // One instance up and refused, another answering: not denied.
+        let instances = [
+            Check::ok("qa server", "Airflow 3.0.2"),
+            Check::ok("qa health", "healthy"),
+            refused.clone(),
+            Check::ok("prod access", "signed in"),
+        ];
+        assert_eq!(denied_detail(&instances), None);
+        assert!(denied_detail(&instances[..3]).is_some());
         assert_eq!(
             denied_detail(&[Check::failed("connection", "down", "h")]),
             None

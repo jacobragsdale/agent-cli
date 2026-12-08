@@ -38,6 +38,19 @@ This round showed why synonyms belong to their domain. ado's "build" meant
 `run`, so "why did the build fail" ranked `airflow run get` first; now a
 domain's synonyms count only for its own commands.
 
+A ranker always ranks something, so search also says when nothing fits.
+Live smoke tests found it confidently sending "helm release list" to `ado
+approval list` and "kubectl top pods" to a destructive `k8s pod run`: a
+filler word scored every command, a three-letter prefix made "log" match
+"login", and "servicebus" matched "service". Now a query naming a task in
+core's `OUTSIDE` list (a product no domain covers), or whose best hit
+matched under half the words that name a thing while one of them is unknown
+to every command, is answered "No curated command matches", with the
+escape hatches (`k8s object get`, `arm resource get`, `http request get`)
+and only then the closest guesses, reads first. `crates/cli/search.toml`'s
+`[[outside]]` queries must all get that answer, and at most 3% of the
+labeled ones may.
+
 A team's binary carries every domain, and a person without a cluster or a
 role would otherwise see an agent reach for `k8s` or `entra` first. So
 search and the overview leave out domains not set up here and those doctor
@@ -56,8 +69,10 @@ first data call in almost every transcript. The naive arm there pulled 17 MB
 of pull requests where the agent-first arm read 7 KB.
 
 The 12 KB guard is the backstop: it cuts the largest list so what prints is
-still valid JSON, saves the whole answer to a file, and says how to narrow
-it. A terminal gets the same cut, only pretty-printed: agent harnesses often
+still valid JSON, saves the whole answer (secrets masked) to a file in
+`~/.cache/agent-cli/overflow/` that is deleted after a day, and says how to
+narrow it. `--fields` does not lift it: `--fields id,description` over a
+long list is still 12 KB at most. A terminal gets the same cut, only pretty-printed: agent harnesses often
 run commands in a PTY. It cuts structurally because a text cut produced invalid JSON in
 design.md's round 2, and Haiku spent 17 calls recovering. This round no call
 reached the guard, over about 104 KB of stdout for 187 calls, and bounded

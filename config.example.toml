@@ -12,7 +12,7 @@
 # holds it), KEY_cmd (a command that prints it, such as `pass show NAME`),
 # which lets many connections share one password, or KEY_kv = "VAULT/SECRET"
 # (a team's shared login in Key Vault, read with your `az login` and kept in
-# secrets.toml under ~/.local/state/agent-cli; `agent-cli config pull` reads them all
+# RAM, secrets.toml under $XDG_RUNTIME_DIR/agent-cli; `agent-cli config pull` reads them all
 # again, and a kept value that stops signing in is read again by itself).
 # KEY_kv = true names the secret for you: agentcli-SECTION-ENTRY-KEY in
 # [core] vault, so a [[sql.connection]] named reporting-prod reads

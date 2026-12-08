@@ -61,6 +61,7 @@ pub(crate) fn from_env(mut setup: Setup) -> Setup {
     // A replayed run is a trial, not a person's use, and its secrets are not.
     setup.state_dir = None;
     setup.secrets = None;
+    setup.runtime_dir = None;
     setup
 }
 

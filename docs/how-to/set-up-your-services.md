@@ -155,8 +155,12 @@ password_kv = true            # kv-contoso-dev/agentcli-sql-reporting-prod-passw
 `agent-cli config` prints each name, so whoever adds the entry knows which
 secret to create. The first command that needs it reads the secret with your `az login`
 (which needs the Key Vault Secrets User role on the vault) and keeps it in
-`secrets.toml` in `~/.local/state/agent-cli/` (`$XDG_STATE_HOME`), never beside your config file (mode 0600; agent-cli writes it,
-nobody edits it). When the kept value stops signing in, because someone
+`secrets.toml` in RAM: `$XDG_RUNTIME_DIR/agent-cli/` (else
+`/dev/shm/agent-cli-UID/`), never on disk and never beside your config file
+(mode 0600; agent-cli writes it, nobody edits it). A reboot or `wsl
+--shutdown` empties it, and the first command after reads Key Vault again;
+`az` access tokens are kept there too, until five minutes before they
+expire or until `az login` or `az account set`. When the kept value stops signing in, because someone
 rotated it, the domain reads Key Vault again and, if the value changed,
 retries once. To read every `*_kv` key again at once:
 

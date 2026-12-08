@@ -106,7 +106,7 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
                     instance.auth_source(),
                     if count == 1 { "" } else { "s" }
                 );
-                checks.push(Check::ok(format!("{name} credential"), detail));
+                checks.push(Check::ok(format!("{name} access"), detail));
             }
             Err(error) => {
                 let hint = error
@@ -120,7 +120,7 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
                         )
                     });
                 checks.push(Check::failed(
-                    format!("{name} credential"),
+                    format!("{name} access"),
                     format!("{error:#}"),
                     hint,
                 ));
@@ -174,7 +174,7 @@ mod tests {
             [
                 ("prod server", true),
                 ("prod health", false),
-                ("prod credential", true)
+                ("prod access", true)
             ]
         );
         assert!(
@@ -308,7 +308,7 @@ mod tests {
         let sent = transport.sent();
         let cookie = |at: usize| {
             sent[at]
-                .headers
+                .secret_headers
                 .iter()
                 .find(|(name, _)| name == "Cookie")
                 .map(|(_, value)| value.as_str())
