@@ -86,14 +86,18 @@ pub(crate) fn parse(args: &[String]) -> Result<Args, Failure> {
             .ok_or_else(|| Failure::usage(format!("{name} needs a value")))?;
         *slot = Some(value);
     }
-    // It goes into a Key Vault URL's host.
+    // It goes into a Key Vault URL's host (3-24 chars, alnum and hyphens,
+    // never starting or ending with a hyphen).
     if let Some(vault) = &parsed.vault
-        && !vault
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && (vault.len() > 24
+            || vault.starts_with('-')
+            || vault.ends_with('-')
+            || !vault
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
     {
         return Err(Failure::usage(format!(
-            "--vault takes a Key Vault's name (letters, digits and hyphens), not {vault:?}"
+            "--vault takes a Key Vault's name (at most 24 letters, digits and hyphens, not starting/ending with '-'), not {vault:?}"
         )));
     }
     Ok(parsed)
@@ -233,7 +237,7 @@ pub(crate) fn builtin(
     checkup(&ctx, domains, &mut report);
     // Rows say what --dry-run stopped; the plans would only repeat them.
     drop(ctx.take_plans());
-    let rows = serde_json::to_value(&report.0)?;
+    let rows = crate::secret::redact_value(serde_json::to_value(&report.0)?);
     output::emit(rows, ctx.globals(), false, out, err, tty)?;
     for note in ctx.take_notes() {
         writeln!(err, "{note}")?;
@@ -267,7 +271,7 @@ fn summary(report: &Report, err: &mut dyn Write) -> Result<()> {
             Status::Fail => "fix",
             _ => continue,
         };
-        let hint = row.hint.as_deref().unwrap_or("see its detail");
+        let hint = crate::secret::redact(row.hint.as_deref().unwrap_or("see its detail"));
         writeln!(
             err,
             "  {label} {} {}: {}",

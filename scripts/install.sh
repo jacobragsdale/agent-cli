@@ -52,6 +52,12 @@ warn() { echo "install: warning: $*" >&2; }
 die() { echo "install: $*" >&2; exit 1; }
 fetch() { curl -fsSL --retry 3 --connect-timeout 15 "$@"; }
 
+# True when a controlling terminal can actually be opened (unlike `[ -r /dev/tty ]`,
+# which checks file mode and returns true in headless Linux sessions).
+has_tty() {
+    ( : </dev/tty ) 2>/dev/null
+}
+
 # Runs a command as root: itself when root, else sudo keeping the proxy, and
 # without a prompt when nobody can answer one. Fails (never exits) otherwise.
 as_root() {
@@ -62,7 +68,7 @@ as_root() {
         return 1
     elif sudo -n true 2>/dev/null; then
         sudo --preserve-env="$PROXY_VARS" "$@"
-    elif [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    elif has_tty; then
         sudo --preserve-env="$PROXY_VARS" "$@" </dev/tty
     else
         warn "sudo wants a password and there is no terminal to type it in: $*"
@@ -122,20 +128,21 @@ oracle() {
             { warn "unzip and patchelf are needed to unpack the Instant Client"; return 1; }
         oracle_zip "$tmp/oracle.zip" "$base" ||
             { warn "could not download the Instant Client zip; mirror it at \$AGENT_CLI_RELEASES/$ORACLE_MIRROR or set AGENT_CLI_ORACLE_ZIP_URL"; return 1; }
-        unzip -q "$tmp/oracle.zip" -d "$tmp/oracle"
+        unzip -q "$tmp/oracle.zip" -d "$tmp/oracle" || return 1
         local lib
         for lib in "$tmp/oracle/$ORACLE_DIR"/{libclntsh.so.*,libclntshcore.so.*,libnnz.so}; do
+            [ -e "$lib" ] || continue
             # shellcheck disable=SC2016 # $ORIGIN is the loader's, not the shell's
-            [ -L "$lib" ] || patchelf --set-rpath '$ORIGIN' "$lib"
+            [ -L "$lib" ] || patchelf --set-rpath '$ORIGIN' "$lib" || return 1
         done
-        echo "$ORACLE_ZIP_SHA256" >"$tmp/oracle/$ORACLE_DIR/.agent-cli-zip-sha256"
-        mkdir -p "$root"
-        rm -rf "${dir:?}"
-        mv "$tmp/oracle/$ORACLE_DIR" "$dir"
+        echo "$ORACLE_ZIP_SHA256" >"$tmp/oracle/$ORACLE_DIR/.agent-cli-zip-sha256" || return 1
+        mkdir -p "$root" || return 1
+        rm -rf "${dir:?}" || return 1
+        mv "$tmp/oracle/$ORACLE_DIR" "$dir" || return 1
     fi
     local system=/usr/lib/x86_64-linux-gnu
     if [ ! -e "$system/libaio.so.1" ] && [ -e "$system/libaio.so.1t64" ]; then
-        ln -sfn "$system/libaio.so.1t64" "$dir/libaio.so.1"
+        ln -sfn "$system/libaio.so.1t64" "$dir/libaio.so.1" || return 1
     fi
     say "Oracle Instant Client in $dir"
 }
@@ -191,22 +198,22 @@ EOF
     fi
     local new
     new=$(mktemp "$config.XXXXXX")
-    if grep -Eq '^[[:space:]]*\[core\][[:space:]]*(#.*)?$' "$config"; then
-        awk -v line="$line" '
-            !done && /^[[:space:]]*\[core\][[:space:]]*(#.*)?$/ { print; print line; done = 1; next }
+    if grep -Eq '^[[:space:]]*\[[[:space:]]*['"'"'"]?core['"'"'"]?[[:space:]]*\][[:space:]]*(#.*)?$' "$config"; then
+        LINE="$line" awk '
+            !done && /^[[:space:]]*\[[[:space:]]*['"'"'"]?core['"'"'"]?[[:space:]]*\][[:space:]]*(#.*)?$/ { print; print ENVIRON["LINE"]; done = 1; next }
             { print }' "$config" >"$new"
     elif grep -Eq '^[[:space:]]*core[[:space:]]*[.=]' "$config"; then
         rm -f "$new"
         say "$config sets [core] without a [core] header; add this line to it: $line"
         return 0
     else
-        awk -v line="$line" '
-            !done && /^[[:space:]]*\[/ { print "[core]"; print line; print ""; done = 1 }
+        LINE="$line" awk '
+            !done && /^[[:space:]]*\[/ { print "[core]"; print ENVIRON["LINE"]; print ""; done = 1 }
             { print }
-            END { if (!done) { print ""; print "[core]"; print line } }' "$config" >"$new"
+            END { if (!done) { print ""; print "[core]"; print ENVIRON["LINE"] } }' "$config" >"$new"
     fi
     cp -p "$config" "$config.bak"
-    chmod 600 "$new"
+    chmod 600 "$config.bak" "$new"
     mv -f "$new" "$config"
     say "added [core] $line to $config (the old one is $config.bak)"
 }
@@ -311,10 +318,10 @@ main() {
     say "agent-cli init: the network, your az login, the team's logins, the clusters, then doctor"
     # init's rows go to stdout, its summary and hints to stderr: the summary
     # is what a person reads here, and `agent-cli init` shows the rows again.
-    if [ -r /dev/tty ] && [ -w /dev/tty ] && [ -t 2 ]; then
-        "$bin" init </dev/tty >/dev/null || true
+    if has_tty && [ -t 2 ]; then
+        PATH="$bin_dir:$PATH" "$bin" init </dev/tty >/dev/null || true
     else
-        "$bin" init --non-interactive >/dev/null || true
+        PATH="$bin_dir:$PATH" "$bin" init --non-interactive >/dev/null || true
     fi
     say "done. To point your agents at agent-cli: agent-cli init --install-agent-rules"
 }

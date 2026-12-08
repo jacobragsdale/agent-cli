@@ -252,10 +252,10 @@ pub(crate) fn store(path: &Path, table: &Table) -> Result<()> {
     Ok(())
 }
 
-/// `agent-cli config pull`: every `*_kv` key read from Key Vault again and
-/// `secrets.toml` rewritten with them; a key that fails keeps its old
-/// value, and one no longer in the config is dropped. Exit 1 when any fails.
-pub(crate) fn pull(ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write, tty: bool) -> Result<Exit> {
+/// Reads every `*_kv` key from Key Vault and updates `secrets.toml`, returning
+/// the raw per-key rows without routing through `output::emit` (so callers
+/// such as `init` are unaffected by `--fields`, `--output` or truncation).
+pub(crate) fn pull_rows(ctx: &Ctx) -> Result<Vec<serde_json::Value>> {
     // A config that cannot be read names no keys, and rewriting the kept
     // values from none would drop them all.
     ctx.config().table()?;
@@ -313,6 +313,14 @@ pub(crate) fn pull(ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write, tty: boo
     {
         store(path, &kept)?;
     }
+    Ok(rows)
+}
+
+/// `agent-cli config pull`: every `*_kv` key read from Key Vault again and
+/// `secrets.toml` rewritten with them; a key that fails keeps its old
+/// value, and one no longer in the config is dropped. Exit 1 when any fails.
+pub(crate) fn pull(ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write, tty: bool) -> Result<Exit> {
+    let rows = pull_rows(ctx)?;
     let failed = rows.iter().any(|row| row["ok"] == false);
     let none = rows.is_empty();
     output::emit(

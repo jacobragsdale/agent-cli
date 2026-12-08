@@ -114,8 +114,10 @@ pub(crate) fn bootstrap(
                 path: path.clone(),
                 text: text.clone(),
             };
+            let mut wrote_own = false;
             match change(ctx, write) {
                 Ok(Some(())) => {
+                    wrote_own = true;
                     changed = true;
                     report.ok(
                         "config",
@@ -135,7 +137,7 @@ pub(crate) fn bootstrap(
                     "check the directory's permissions",
                 ),
             }
-            if changed { Some(text) } else { own }
+            if wrote_own { Some(text) } else { own }
         }
         Err(why) => {
             let mut lines = Vec::new();
@@ -489,18 +491,19 @@ pub(crate) fn pull(ctx: &Ctx, signed_in: bool, report: &mut Report) {
         );
         return;
     }
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    if let Err(error) = vault::pull(ctx, &mut out, &mut err, false) {
-        let (_, message, hint) = describe(&error);
-        report.fail(
-            "config",
-            "shared logins",
-            message,
-            hint.unwrap_or_else(|| "agent-cli config pull".to_owned()),
-        );
-        return;
-    }
-    let rows: Vec<Json> = serde_json::from_slice(&out).unwrap_or_default();
+    let rows = match vault::pull_rows(ctx) {
+        Ok(rows) => rows,
+        Err(error) => {
+            let (_, message, hint) = describe(&error);
+            report.fail(
+                "config",
+                "shared logins",
+                message,
+                hint.unwrap_or_else(|| "agent-cli config pull".to_owned()),
+            );
+            return;
+        }
+    };
     let failed: Vec<&Json> = rows.iter().filter(|row| row["ok"] == false).collect();
     let kept = match &ctx.secrets {
         Some(path) => format!("kept in RAM, {}", path.display()),

@@ -74,6 +74,17 @@ pub(crate) fn connect(
         }
     };
     for name in contexts {
+        let valid =
+            !name.starts_with('-') && !name.chars().any(|c| c.is_whitespace() || c.is_control());
+        if !valid {
+            report.fail(
+                "aks",
+                &name,
+                format!("invalid kube context name {name:?} in [[k8s.scope]]"),
+                "fix the context name in config.toml / team.toml (must not start with '-' or hold whitespace)",
+            );
+            continue;
+        }
         let state = states.get(&name).unwrap_or(&State::Missing);
         match state {
             State::Ready(how) => report.ok("aks", &name, format!("in the kubeconfig; {how}")),
@@ -182,7 +193,7 @@ fn fetch(ctx: &Ctx, domains: &[Domain], name: &str, report: &mut Report) {
         );
         return;
     };
-    let run = parse_leaf(connect, &[name.to_owned()])
+    let run = parse_leaf(connect, &["--".to_owned(), name.to_owned()])
         .map_err(anyhow::Error::from)
         .and_then(|matches| (connect.run)(ctx, &matches));
     match run {
