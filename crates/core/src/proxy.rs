@@ -194,20 +194,18 @@ impl Ctx {
         if RESOLVING.with(|resolving| resolving.replace(true)) {
             return Ok(None);
         }
-        let resolved = (|| {
-            let key = |name: &str| self.config().core(name);
-            let credential = Credential::from_keys(
-                "proxy_password",
-                key("proxy_password"),
-                key("proxy_password_env"),
-                key("proxy_password_cmd"),
-                key("proxy_password_kv"),
-            )
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                RESOLVING.with(|resolving| resolving.set(false));
+            }
+        }
+        let _reset = Reset;
+        let [plain, env, cmd, kv] = self.config().core_credential("proxy_password");
+        let credential = Credential::from_keys("proxy_password", plain, env, cmd, kv)
             .map_err(|why| Failure::setup(format!("[core] {why}")))?;
-            credential.map(|c| c.resolve(self)).transpose()
-        })();
-        RESOLVING.with(|resolving| resolving.set(false));
-        let password = resolved?;
+        let password = credential.map(|c| c.resolve(self)).transpose()?;
+        drop(_reset);
         *locked(&self.proxy_password) = Some(password.clone());
         Ok(password)
     }

@@ -8,6 +8,7 @@
 //! what confirms the server stopped. A server that never answers is said
 //! to be maybe still running, with its session id, never "cancelled".
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -27,11 +28,20 @@ const RESET_WAIT: Duration = Duration::from_secs(5);
 /// reach the server and come back.
 const BREAK_WAIT: Duration = Duration::from_secs(5);
 
+static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
+
 /// What the session's one connection is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum State {
     Idle,
-    Busy,
+    /// Running the call with this id; an abandoned call can never clear a
+    /// later call's state.
+    Busy(u64),
+    /// A signal is stopping the session: no new call may start, and `busy`
+    /// holds the active call id until its thread leaves OCI.
+    Stopping {
+        busy: Option<u64>,
+    },
     /// Logged off by a signal: no call may start.
     Closed,
 }
@@ -44,14 +54,22 @@ fn state(busy: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 /// Marks the connection idle again when the call's thread is done with it,
-/// a panic included.
-struct Call(Busy);
+/// a panic included. Dropped *before* sending the call's answer so the next
+/// call cannot race with its drop.
+struct Call {
+    busy: Busy,
+    id: u64,
+}
 
 impl Drop for Call {
     fn drop(&mut self) {
-        let mut state = state(&self.0);
-        if *state == State::Busy {
-            *state = State::Idle;
+        let mut state = state(&self.busy);
+        match *state {
+            State::Busy(id) if id == self.id => *state = State::Idle,
+            State::Stopping { busy: Some(id) } if id == self.id => {
+                *state = State::Stopping { busy: None };
+            }
+            _ => {}
         }
     }
 }
@@ -70,19 +88,24 @@ pub(super) fn call<T: Send + 'static>(
     deadline: Instant,
     work: impl FnOnce(&Driver) -> Result<T> + Send + 'static,
 ) -> Ended<T> {
+    let id = NEXT_CALL.fetch_add(1, Ordering::Relaxed);
     {
         let mut state = state(busy);
-        if *state == State::Closed {
+        if *state != State::Idle {
             return Ended::Done(Err(anyhow!("the session was closed by a signal")));
         }
-        *state = State::Busy;
+        *state = State::Busy(id);
     }
-    let call = Call(Arc::clone(busy));
+    let call = Call {
+        busy: Arc::clone(busy),
+        id,
+    };
     let (done, answer) = mpsc::channel();
     let on = Arc::clone(driver);
     thread::spawn(move || {
-        let _call = call;
-        let _ = done.send(work(&on));
+        let out = work(&on);
+        drop(call);
+        let _ = done.send(out);
     });
     let waited = (deadline + RESET_WAIT).saturating_duration_since(Instant::now());
     match answer.recv_timeout(waited) {
@@ -124,15 +147,33 @@ fn join_by<T>(thread: JoinHandle<T>, until: Instant) {
 // the process is gone; `sql session cancel` from a second session stops it,
 // for a login with ALTER SYSTEM.
 pub(super) fn stop(driver: &Driver, busy: &Mutex<State>) {
-    if *state(busy) == State::Busy {
+    let was_busy = {
+        let mut state = state(busy);
+        match *state {
+            State::Idle => {
+                *state = State::Closed;
+                let _ = driver.close();
+                return;
+            }
+            State::Busy(id) => {
+                *state = State::Stopping { busy: Some(id) };
+                true
+            }
+            State::Stopping { .. } | State::Closed => return,
+        }
+    };
+    if was_busy {
         let _ = driver.break_execution();
         let until = Instant::now() + BREAK_WAIT;
-        while Instant::now() < until && *state(busy) == State::Busy {
+        while Instant::now() < until {
+            if matches!(*state(busy), State::Stopping { busy: None }) {
+                break;
+            }
             thread::sleep(Duration::from_millis(10));
         }
     }
     let mut state = state(busy);
-    if *state == State::Idle {
+    if matches!(*state, State::Stopping { busy: None }) {
         *state = State::Closed;
         let _ = driver.close();
     }
@@ -179,11 +220,31 @@ mod tests {
 
     #[test]
     fn a_finished_call_leaves_the_connection_idle_and_a_closed_one_refuses_calls() {
-        let busy: Busy = Arc::new(Mutex::new(State::Busy));
-        drop(Call(Arc::clone(&busy)));
+        let busy: Busy = Arc::new(Mutex::new(State::Busy(1)));
+        drop(Call {
+            busy: Arc::clone(&busy),
+            id: 1,
+        });
         assert_eq!(*state(&busy), State::Idle);
+        // An older call's drop never clears a newer call's state.
+        *state(&busy) = State::Busy(2);
+        drop(Call {
+            busy: Arc::clone(&busy),
+            id: 1,
+        });
+        assert_eq!(*state(&busy), State::Busy(2));
+        // Dropping while stopping marks the slot free without reopening Idle.
+        *state(&busy) = State::Stopping { busy: Some(2) };
+        drop(Call {
+            busy: Arc::clone(&busy),
+            id: 2,
+        });
+        assert_eq!(*state(&busy), State::Stopping { busy: None });
         *state(&busy) = State::Closed;
-        drop(Call(Arc::clone(&busy)));
+        drop(Call {
+            busy: Arc::clone(&busy),
+            id: 2,
+        });
         assert_eq!(*state(&busy), State::Closed, "a stop's close stands");
     }
 

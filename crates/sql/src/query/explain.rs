@@ -57,10 +57,13 @@ fn query_explain(ctx: &Ctx, args: ExplainArgs) -> Result<Plan> {
         .hint(example)
         .into());
     };
-    if leading_word(&statement.sql) == "explain" {
+    if matches!(
+        leading_word(&statement.sql, spec.kind).as_deref(),
+        Some("explain" | "analyze" | "analyse")
+    ) {
         return Err(Failure::usage(
-            "give the statement without EXPLAIN: agent-cli adds it, and never ANALYZE, which \
-             would run the statement",
+            "give the statement without EXPLAIN or ANALYZE: agent-cli adds EXPLAIN without \
+             ANALYZE, which would run the statement",
         )
         .hint(example)
         .into());
@@ -83,13 +86,10 @@ fn query_explain(ctx: &Ctx, args: ExplainArgs) -> Result<Plan> {
     })
 }
 
-/// The statement's first word, lower case.
-fn leading_word(sql: &str) -> String {
-    sql.trim_start()
-        .chars()
-        .take_while(char::is_ascii_alphabetic)
-        .collect::<String>()
-        .to_ascii_lowercase()
+/// The statement's first word (skipping comments and leading parentheses),
+/// lower case.
+fn leading_word(sql: &str, kind: crate::config::Kind) -> Option<String> {
+    crate::split::leading_word(sql, kind)
 }
 
 command! {
@@ -138,6 +138,8 @@ mod tests {
             ),
             ("EXPLAIN ANALYZE select 1", "without EXPLAIN"),
             ("explain select 1", "without EXPLAIN"),
+            ("/* c */ (ANALYZE) delete from t", "without EXPLAIN"),
+            ("ANALYZE delete from t", "without EXPLAIN"),
         ] {
             let outcome = sql(
                 &["sql", "query", "explain", "--conn", "ms", statement],

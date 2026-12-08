@@ -19,7 +19,7 @@ mod classify;
 use std::ops::Range;
 
 use crate::config::Kind;
-pub use classify::{controls_transaction, writes};
+pub use classify::{controls_transaction, leading_word, writes};
 
 /// One piece of a script that is not whitespace or a comment.
 #[derive(Clone, Debug, PartialEq, Eq)]

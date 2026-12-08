@@ -697,3 +697,43 @@ fn a_kv_key_set_to_true_reads_the_secret_named_for_its_entry_and_a_persons_own_c
         broken.stderr
     );
 }
+
+#[test]
+fn policy_and_read_only_replace_each_other_across_included_layers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+
+    // team.toml uses read_only = true; user overrides with policy = "allow".
+    std::fs::write(
+        dir.path().join("team.toml"),
+        "[[shop.store]]\nname = \"prod\"\nread_only = true\n",
+    )
+    .unwrap();
+    let user =
+        "[core]\ninclude = \"team.toml\"\n\n[[shop.store]]\nname = \"prod\"\npolicy = \"allow\"\n";
+    let mut setup = Setup::fake(FakeTransport::answering([Answer::ok("{}")]));
+    setup.config = Config::parse(&path, Some(user), Vec::new());
+    let ok = run(
+        DOMAINS,
+        &["shop", "order", "update", "7", "--store=prod"],
+        setup,
+    );
+    assert_eq!(ok.code, 0, "{ok:?}");
+
+    // Reverse: team.toml uses policy = "read_only"; user overrides with read_only = false.
+    std::fs::write(
+        dir.path().join("team.toml"),
+        "[[shop.store]]\nname = \"prod\"\npolicy = \"read_only\"\n",
+    )
+    .unwrap();
+    let user =
+        "[core]\ninclude = \"team.toml\"\n\n[[shop.store]]\nname = \"prod\"\nread_only = false\n";
+    let mut setup = Setup::fake(FakeTransport::answering([Answer::ok("{}")]));
+    setup.config = Config::parse(&path, Some(user), Vec::new());
+    let ok = run(
+        DOMAINS,
+        &["shop", "order", "update", "7", "--store=prod"],
+        setup,
+    );
+    assert_eq!(ok.code, 0, "{ok:?}");
+}

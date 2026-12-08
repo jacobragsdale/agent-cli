@@ -88,17 +88,33 @@ pub fn config_dir(ctx: &Ctx, client_dir: Option<&Path>) -> Option<PathBuf> {
         return None;
     }
     if let Some(client) = client_dir
-        && (!client.join(CLIENT_LIBRARY).exists()
-            || client.join("network/admin/sqlnet.ora").exists())
+        && (!has_client_library(client) || client.join("network/admin/sqlnet.ora").exists())
     {
         return None;
     }
     let base = match ctx.env("XDG_CONFIG_HOME") {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(ctx.env("HOME")?).join(".config"),
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
+        _ => PathBuf::from(ctx.env("HOME")?).join(".config"),
     };
     let dir = base.join("agent-cli").join("oracle");
     prepared(&dir).then_some(dir)
+}
+
+/// True when `dir` holds the Instant Client library (including versioned
+/// `.so.19.1` / `.so.23.1` copies shipped without an unversioned symlink).
+fn has_client_library(dir: &Path) -> bool {
+    if dir.join(CLIENT_LIBRARY).exists() {
+        return true;
+    }
+    let prefix = format!("{CLIENT_LIBRARY}.");
+    std::fs::read_dir(dir).ok().is_some_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(&prefix))
+        })
+    })
 }
 
 /// Whether `dir` holds a `sqlnet.ora`, written now if it did not; one that

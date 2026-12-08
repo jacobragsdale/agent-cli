@@ -185,8 +185,9 @@ fn shut_down(signal: i32, name: &'static str) {
     if BEGAN.set(Instant::now()).is_err() {
         return;
     }
+    let taken = take_all();
     thread::spawn(move || {
-        let (stopped, slow) = run_all(take_all(), GRACE);
+        let (stopped, slow) = run_all(taken, GRACE);
         // Not eprintln!, which panics on a closed stderr, as a dead
         // parent's pipe is, and the exit below would never come.
         let _ = writeln!(std::io::stderr(), "{}", said(name, &stopped, &slow));

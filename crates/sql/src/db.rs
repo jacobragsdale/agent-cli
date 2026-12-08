@@ -234,12 +234,16 @@ impl Session {
             // SHOWPLAN must be alone in its batch; while it is on the server
             // compiles each statement and runs none. The session ends with
             // the command, so it is never set off again.
-            Driver::Mssql(session) => session
-                .run("set showplan_text on", Fetch::ALL, deadline)
-                .and_then(|_| session.run(sql, Fetch::ALL, deadline))
-                .map(|ran| lines(&ran)),
+            Driver::Mssql(session) => session.explain(sql, deadline).map(|ran| lines(&ran)),
+            // `(analyze false)` fixes the option list so a statement that
+            // starts with `ANALYZE` or `(ANALYZE)` is rejected by Postgres
+            // rather than parsed as an EXPLAIN option and executed.
             Driver::Postgres(session) => session
-                .run(&format!("explain {sql}"), Fetch::ALL, deadline)
+                .run(
+                    &format!("explain (analyze false) {sql}"),
+                    Fetch::ALL,
+                    deadline,
+                )
                 .map(|ran| lines(&ran)),
         };
         self.found(planned)
@@ -349,13 +353,17 @@ pub fn not_cancelled(conn: &str, id: Option<&str>) -> anyhow::Error {
         Some(id) if id.contains(',') => (
             format!(" as session {id}"),
             format!(
-                "agent-cli sql session cancel --conn {conn} {id} --yes  (it needs ALTER SYSTEM,                  else a DBA runs it); if breaks never land on this network, set disable_oob =                  true on the connection"
+                "agent-cli sql session cancel --conn {conn} {id} --yes  (it needs ALTER SYSTEM, \
+                 else a DBA runs it); if breaks never land on this network, set disable_oob = \
+                 true on the connection"
             ),
         ),
         Some(sid) => (
             format!(" as SID {sid}"),
             format!(
-                "a DBA cancels SID {sid} (alter system cancel sql 'SID,SERIAL#', the serial# is                  in v$session); if breaks never land on this network, set disable_oob = true                  on the {conn} connection"
+                "a DBA cancels SID {sid} (alter system cancel sql 'SID,SERIAL#', the serial# is \
+                 in v$session); if breaks never land on this network, set disable_oob = true \
+                 on the {conn} connection"
             ),
         ),
         None => (
@@ -365,7 +373,8 @@ pub fn not_cancelled(conn: &str, id: Option<&str>) -> anyhow::Error {
         ),
     };
     Failure::timed_out(format!(
-        "{NOT_CANCELLED}: the server did not confirm the break, so it may still be running          there{session}"
+        "{NOT_CANCELLED}: the server did not confirm the break, so it may still be running \
+         there{session}"
     ))
     .hint(hint)
     .into()

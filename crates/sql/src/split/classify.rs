@@ -90,31 +90,39 @@ const POSTGRES_WRITE_WORDS: &[&str] = &[
 /// `_xact`, `try_`) and every statistics reset.
 const POSTGRES_WRITE_PREFIXES: &[&str] = &["pg_advisory", "pg_try_advisory", "pg_stat_reset"];
 
-/// What may follow Postgres's `explain` before the statement it explains.
-const EXPLAIN_OPTIONS: &[&str] = &[
-    "verbose",
-    "costs",
-    "settings",
-    "generic_plan",
-    "buffers",
-    "serialize",
-    "wal",
-    "timing",
-    "summary",
-    "memory",
-    "format",
-    "text",
-    "xml",
-    "json",
-    "yaml",
-    "true",
-    "false",
-    "on",
-    "off",
-    "none",
-    "1",
-    "0",
+/// Statements Postgres `EXPLAIN` can wrap: scanning options stops here so
+/// any new EXPLAIN option (such as Postgres 17's `SERIALIZE BINARY`) cannot
+/// hide a trailing `ANALYZE`.
+const EXPLAIN_STATEMENTS: &[&str] = &[
+    "select", "with", "table", "values", "insert", "update", "delete", "merge", "create",
+    "declare", "execute", "refresh",
 ];
+
+/// The first word of `sql` outside comments and leading `(`, lower case.
+pub fn leading_word(sql: &str, kind: Kind) -> Option<String> {
+    for token in tokens(sql, kind) {
+        match token {
+            Token::Symbol(_, '(') => continue,
+            Token::Word(range) => return Some(sql[range].to_ascii_lowercase()),
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Unquotes a Postgres `"identifier"` (with `""` escapes) in lower case.
+fn unquote_ident(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.replace("\"\"", "\"").to_ascii_lowercase())
+}
+
+/// Whether `word` is a Postgres write/side-effect function or keyword.
+fn postgres_writes(word: &str) -> bool {
+    POSTGRES_WRITE_WORDS.contains(&word)
+        || POSTGRES_WRITE_PREFIXES
+            .iter()
+            .any(|prefix| word.starts_with(prefix))
+}
 
 /// Whether `sql` may change anything. Conservative: it is a read only when
 /// its first word is `select` or `with` (on Postgres also `show`, `table`,
@@ -126,19 +134,33 @@ const EXPLAIN_OPTIONS: &[&str] = &[
 // autonomous transaction, a Postgres function); the real guard is a
 // read-only login, or a read-only connection on Oracle and Postgres.
 pub fn writes(sql: &str, kind: Kind) -> bool {
-    // Each word, and whether the token before it was a word too.
-    let mut words = Vec::new();
+    let list = tokens(sql, kind);
+    // Each word with its index in `list` and whether the previous token was
+    // also a word (no punctuation or quoted token between them).
+    let mut words: Vec<(String, usize, bool)> = Vec::new();
     let mut after_word = false;
-    for token in tokens(sql, kind) {
+    for (idx, token) in list.iter().enumerate() {
         match token {
             Token::Word(range) => {
-                words.push((sql[range].to_ascii_lowercase(), after_word));
+                words.push((sql[range.clone()].to_ascii_lowercase(), idx, after_word));
                 after_word = true;
+            }
+            // On Postgres, a double-quoted function call like `"set_config"(…)`
+            // or `"pg_terminate_backend"(…)` invokes the same function as the
+            // unquoted name.
+            Token::Quoted(range) if kind == Kind::Postgres => {
+                if matches!(list.get(idx + 1), Some(Token::Symbol(_, '(')))
+                    && let Some(ident) = unquote_ident(&sql[range.clone()])
+                    && (postgres_writes(&ident) || ident == "nextval")
+                {
+                    return true;
+                }
+                after_word = false;
             }
             _ => after_word = false,
         }
     }
-    let Some((first, _)) = words.first() else {
+    let Some((first, _, _)) = words.first() else {
         return true;
     };
     match first.as_str() {
@@ -147,27 +169,38 @@ pub fn writes(sql: &str, kind: Kind) -> bool {
         "explain" if kind == Kind::Postgres => {
             let mut options = words[1..]
                 .iter()
-                .map(|(word, _)| word.as_str())
-                .take_while(|word| {
-                    *word == "analyze" || *word == "analyse" || EXPLAIN_OPTIONS.contains(word)
-                });
+                .map(|(word, _, _)| word.as_str())
+                .take_while(|word| !EXPLAIN_STATEMENTS.contains(word));
             if options.any(|word| word == "analyze" || word == "analyse") {
                 return true;
             }
         }
         _ => return true,
     }
+    let is_openrowset_bulk = |openrowset_idx: usize| -> bool {
+        matches!(list.get(openrowset_idx + 1), Some(Token::Symbol(_, '(')))
+            && matches!(
+                list.get(openrowset_idx + 2),
+                Some(Token::Word(r)) if sql[r.clone()].eq_ignore_ascii_case("bulk")
+            )
+    };
     let words = &words[1..];
-    words.iter().enumerate().any(|(at, (word, joined))| {
+    words.iter().enumerate().any(|(at, (word, idx, joined))| {
         let word = word.as_str();
         let before = if at > 0 { words[at - 1].0.as_str() } else { "" };
-        let after = words.get(at + 1).map_or("", |(next, _)| next.as_str());
         // The word right before, with nothing between: a pair.
         let previous = if *joined { before } else { "" };
-        // `OPENROWSET(BULK 'file', …)` reads a file (Synapse reads the lake
-        // so); OPENROWSET with a provider can run a query elsewhere.
-        let reads_a_file =
-            (word == "openrowset" && after == "bulk") || (word == "bulk" && before == "openrowset");
+        // Only `OPENROWSET(BULK 'file', …)` reads a file (Synapse reads the
+        // lake so); `OPENROWSET('provider', …) bulk` (table alias) must still
+        // classify as a write.
+        let reads_a_file = (word == "openrowset" && is_openrowset_bulk(*idx))
+            || (word == "bulk"
+                && *idx >= 2
+                && matches!(list.get(*idx - 1), Some(Token::Symbol(_, '(')))
+                && matches!(
+                    list.get(*idx - 2),
+                    Some(Token::Word(r)) if sql[r.clone()].eq_ignore_ascii_case("openrowset")
+                ));
         // SQL Server's `next value for seq` moves the sequence; Postgres's
         // `for share` and `for key share` lock rows, which a read-only
         // transaction refuses.
@@ -175,10 +208,7 @@ pub fn writes(sql: &str, kind: Kind) -> bool {
             || (previous == "next" && word == "value")
             || (kind == Kind::Mssql && MSSQL_WRITE_WORDS.contains(&word))
             || (kind == Kind::Postgres
-                && (POSTGRES_WRITE_WORDS.contains(&word)
-                    || POSTGRES_WRITE_PREFIXES
-                        .iter()
-                        .any(|prefix| word.starts_with(prefix))
+                && (postgres_writes(word)
                     || (word == "share" && matches!(previous, "for" | "key"))))
     })
 }
@@ -408,5 +438,33 @@ mod tests {
         assert!(writes("select s.nextval from dual", Kind::Oracle));
         assert!(writes("begin null; end;", Kind::Oracle));
         assert!(!writes("select q'[drop table t]' from dual", Kind::Oracle));
+
+        // Review regressions: OPENROWSET alias trick, Postgres 17 EXPLAIN
+        // options before ANALYZE, and double-quoted Postgres write functions.
+        assert!(writes(
+            "select * from openrowset('SQLNCLI', 'server=x', 'exec dbo.purge') bulk",
+            Kind::Mssql
+        ));
+        assert!(!writes(
+            "select * from openrowset(bulk 'https://contoso.dfs.core.windows.net/c/f.parquet', format = 'parquet') as r",
+            Kind::Mssql
+        ));
+        assert!(writes(
+            "explain (serialize binary, analyze) select 1",
+            Kind::Postgres
+        ));
+        assert!(!writes(
+            "explain (serialize binary, costs off) select 1",
+            Kind::Postgres
+        ));
+        for quoted in [
+            r#"select "set_config"('default_transaction_read_only', 'off', false)"#,
+            r#"select "pg_terminate_backend"(42)"#,
+            r#"select "pg_advisory_lock"(1)"#,
+            r#"select "dblink"('host=x', 'delete from t')"#,
+            r#"select "nextval"('orders_id_seq')"#,
+        ] {
+            assert!(writes(quoted, Kind::Postgres), "{quoted}");
+        }
     }
 }

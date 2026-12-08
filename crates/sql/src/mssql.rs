@@ -15,6 +15,8 @@
 //! before is cut short: nothing before it left session state to lose, so
 //! the next batch simply reconnects.
 
+mod cell;
+
 use std::net::Shutdown;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, Once, PoisonError};
@@ -25,12 +27,12 @@ use anyhow::{Result, anyhow};
 use futures_util::TryStreamExt as _;
 use serde_json::Value;
 use tiberius::error::Error as TiberiusError;
-use tiberius::{AuthMethod, Client, ColumnData, ColumnType, EncryptionLevel, QueryItem};
-use time::Date as CalendarDate;
+use tiberius::{AuthMethod, Client, ColumnData, EncryptionLevel, QueryItem};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::runtime::{Builder, Runtime};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt as _};
 
+use self::cell::{cell, type_name};
 use crate::config::Connection;
 use crate::db::{self, Fetch, Ran, ResultSet};
 
@@ -106,7 +108,7 @@ impl Session {
         // can be.
         let raced = std::panic::catch_unwind(AssertUnwindSafe(|| {
             runtime.block_on(async {
-                tokio::time::timeout_at(deadline.into(), stream(client, sql, fetch)).await
+                tokio::time::timeout_at(deadline.into(), stream(client, sql, fetch, true)).await
             })
         }));
         match raced {
@@ -137,6 +139,41 @@ impl Session {
                     "a column the driver cannot read ({why}); cast it in the query to a type it \
                      can, such as nvarchar"
                 ))
+            }
+        }
+    }
+
+    /// Reads the server's text plan for `sql` without running it: `SET
+    /// SHOWPLAN_TEXT ON` must not trigger the `select @@rowcount` follow-up
+    /// (which would return a plan string rather than an integer count).
+    pub fn explain(&mut self, sql: &str, deadline: Instant) -> Result<Ran> {
+        if self.client.is_none() {
+            self.connect(deadline)?;
+        }
+        let (Some(runtime), Some(client)) = (&self.runtime, &mut self.client) else {
+            unreachable!("a connect leaves a client and the runtime is only taken by drop");
+        };
+        let raced = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            runtime.block_on(async {
+                tokio::time::timeout_at(deadline.into(), async {
+                    let _ = stream(client, "set showplan_text on", Fetch::ALL, false).await?;
+                    stream(client, sql, Fetch::ALL, false).await
+                })
+                .await
+            })
+        }));
+        self.disconnect();
+        match raced {
+            Ok(Ok(Ok((ran, _)))) => Ok(ran),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(_elapsed)) => Err(db::timed_out()),
+            Err(panic) => {
+                let why = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("it panicked");
+                Err(anyhow!("the driver panicked reading the plan ({why})"))
             }
         }
     }
@@ -277,7 +314,12 @@ async fn connect_alive(addr: String) -> std::io::Result<TcpStream> {
 /// Runs one batch with `simple_query`, which takes several statements and
 /// hands back several result sets. True alongside when it stopped reading
 /// before the server finished.
-async fn stream(driver: &mut Driver, sql: &str, fetch: Fetch) -> Result<(Ran, bool)> {
+async fn stream(
+    driver: &mut Driver,
+    sql: &str,
+    fetch: Fetch,
+    count_affected: bool,
+) -> Result<(Ran, bool)> {
     let mut ran = Ran::default();
     {
         let mut query = driver.simple_query(sql).await.map_err(failure)?;
@@ -330,7 +372,7 @@ async fn stream(driver: &mut Driver, sql: &str, fetch: Fetch) -> Result<(Ran, bo
     // A batch with no result set: an UPDATE, a DELETE, an EXEC. tiberius
     // drops the DONE token that carries the count, so the session is asked;
     // @@rowcount outlives the batch.
-    if ran.sets.is_empty() {
+    if count_affected && ran.sets.is_empty() {
         let affected = driver
             .simple_query("select @@rowcount")
             .await
@@ -338,7 +380,7 @@ async fn stream(driver: &mut Driver, sql: &str, fetch: Fetch) -> Result<(Ran, bo
             .into_row()
             .await
             .map_err(failure)?
-            .and_then(|row| row.get::<i32, _>(0))
+            .and_then(|row| row.try_get::<i32, _>(0).ok().flatten())
             .unwrap_or_default();
         ran.sets.push(ResultSet {
             rows_affected: affected.max(0).unsigned_abs().into(),
@@ -369,162 +411,6 @@ fn whole(ran: &mut Ran, pieces: Option<Vec<String>>, fetch: Fetch) -> bool {
         }
         _ => true,
     }
-}
-
-/// What the server would call the column, as near as the wire type says: a
-/// nullable `smalldatetime` arrives as a `datetime`.
-fn type_name(column_type: ColumnType) -> &'static str {
-    match column_type {
-        ColumnType::Null => "null",
-        ColumnType::Bit | ColumnType::Bitn => "bit",
-        ColumnType::Int1 => "tinyint",
-        ColumnType::Int2 => "smallint",
-        ColumnType::Int4 | ColumnType::Intn => "int",
-        ColumnType::Int8 => "bigint",
-        ColumnType::Datetime4 => "smalldatetime",
-        ColumnType::Float4 => "real",
-        ColumnType::Float8 | ColumnType::Floatn => "float",
-        ColumnType::Money => "money",
-        ColumnType::Money4 => "smallmoney",
-        ColumnType::Datetime | ColumnType::Datetimen => "datetime",
-        ColumnType::Guid => "uniqueidentifier",
-        ColumnType::Decimaln => "decimal",
-        ColumnType::Numericn => "numeric",
-        ColumnType::Daten => "date",
-        ColumnType::Timen => "time",
-        ColumnType::Datetime2 => "datetime2",
-        ColumnType::DatetimeOffsetn => "datetimeoffset",
-        ColumnType::BigVarBin => "varbinary",
-        ColumnType::BigVarChar => "varchar",
-        ColumnType::BigBinary => "binary",
-        ColumnType::BigChar => "char",
-        ColumnType::NVarchar => "nvarchar",
-        ColumnType::NChar => "nchar",
-        ColumnType::Xml => "xml",
-        ColumnType::Udt => "udt",
-        ColumnType::Text => "text",
-        ColumnType::Image => "image",
-        ColumnType::NText => "ntext",
-        ColumnType::SSVariant => "sql_variant",
-    }
-}
-
-/// One value as JSON. The column type only matters for money, which the
-/// protocol delivers as a float.
-fn cell(column_type: ColumnType, data: &ColumnData<'static>) -> Value {
-    let datetime = |text: String| Value::String(text);
-    match data {
-        ColumnData::Bit(Some(value)) => Value::Bool(*value),
-        ColumnData::U8(Some(value)) => db::int(i64::from(*value)),
-        ColumnData::I16(Some(value)) => db::int(i64::from(*value)),
-        ColumnData::I32(Some(value)) => db::int(i64::from(*value)),
-        ColumnData::I64(Some(value)) => db::int(*value),
-        ColumnData::F32(Some(value)) => db::float(db::widen(*value)),
-        ColumnData::F64(Some(value)) => match column_type {
-            // ponytail: tiberius has already decoded money through an f64,
-            // so past 2^39 (about 5.5e11) the last places are the float's
-            // guess; cast the column to decimal(19,4) if that range matters.
-            ColumnType::Money | ColumnType::Money4 => db::decimal(format!("{value:.4}")),
-            _ => db::float(*value),
-        },
-        ColumnData::Numeric(Some(value)) => db::decimal(decimal(*value)),
-        ColumnData::String(Some(value)) => Value::String(value.to_string()),
-        ColumnData::Guid(Some(value)) => Value::String(value.to_string()),
-        ColumnData::Xml(Some(value)) => Value::String(value.to_string()),
-        ColumnData::Binary(Some(value)) => db::bytes(value),
-        ColumnData::Date(Some(value)) => datetime(day(SQL_EPOCH, i64::from(value.days()))),
-        ColumnData::Time(Some(value)) => datetime(clock(value.increments(), value.scale())),
-        ColumnData::DateTime(Some(value)) => datetime(format!(
-            "{}T{}",
-            day(DATETIME_EPOCH, i64::from(value.days())),
-            // The wire counts 1/300 s; SQL Server shows milliseconds rounded
-            // to .000, .003 and .007.
-            clock((u64::from(value.seconds_fragments()) * 10 + 1) / 3, 3)
-        )),
-        ColumnData::SmallDateTime(Some(value)) => datetime(format!(
-            "{}T{}",
-            day(DATETIME_EPOCH, i64::from(value.days())),
-            clock(u64::from(value.seconds_fragments()) * 60, 0)
-        )),
-        ColumnData::DateTime2(Some(value)) => datetime(format!(
-            "{}T{}",
-            day(SQL_EPOCH, i64::from(value.date().days())),
-            clock(value.time().increments(), value.time().scale())
-        )),
-        ColumnData::DateTimeOffset(Some(value)) => datetime(offset_datetime(*value)),
-        // Every remaining arm is that variant's `None`.
-        _ => Value::Null,
-    }
-}
-
-/// `date` and `datetime2` count from year one; `datetime` counts from 1900.
-const SQL_EPOCH: CalendarDate = time::macros::date!(0001 - 01 - 01);
-const DATETIME_EPOCH: CalendarDate = time::macros::date!(1900 - 01 - 01);
-
-fn day(epoch: CalendarDate, days: i64) -> String {
-    match epoch.checked_add(time::Duration::days(days)) {
-        Some(date) => format!(
-            "{:04}-{:02}-{:02}",
-            date.year(),
-            u8::from(date.month()),
-            date.day()
-        ),
-        None => format!("<day {days}>"),
-    }
-}
-
-/// `increments` is a count of 10^-`scale` seconds since midnight.
-fn clock(increments: u64, scale: u8) -> String {
-    let unit = 10u64.pow(u32::from(scale));
-    let (seconds, fraction) = (increments / unit, increments % unit);
-    let time = format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3600,
-        (seconds / 60) % 60,
-        seconds % 60
-    );
-    if scale == 0 {
-        time
-    } else {
-        format!("{time}.{fraction:0width$}", width = usize::from(scale))
-    }
-}
-
-/// The wire carries a `datetimeoffset` as UTC plus the offset it was written
-/// with; putting the offset back reads the value as stored.
-fn offset_datetime(value: tiberius::time::DateTimeOffset) -> String {
-    let time = value.datetime2().time();
-    let scale = time.scale();
-    let unit = i128::from(10u64.pow(u32::from(scale)));
-    let per_day = 86_400 * unit;
-    let local = i128::from(time.increments()) + i128::from(value.offset()) * 60 * unit;
-    let days = i64::from(value.datetime2().date().days()) + (local.div_euclid(per_day) as i64);
-    let increments = local.rem_euclid(per_day) as u64;
-    let minutes = value.offset().abs();
-    format!(
-        "{}T{}{}{:02}:{:02}",
-        day(SQL_EPOCH, days),
-        clock(increments, scale),
-        if value.offset() < 0 { '-' } else { '+' },
-        minutes / 60,
-        minutes % 60
-    )
-}
-
-/// tiberius' own `Display` prints `-1234.-5678` for a negative value.
-fn decimal(value: tiberius::numeric::Numeric) -> String {
-    let scale = usize::from(value.scale());
-    if scale == 0 {
-        return value.value().to_string();
-    }
-    let unit = 10u128.pow(value.scale().into());
-    let magnitude = value.value().unsigned_abs();
-    format!(
-        "{}{}.{:0scale$}",
-        if value.value() < 0 { "-" } else { "" },
-        magnitude / unit,
-        magnitude % unit,
-    )
 }
 
 /// The next step for Synapse's refusal of a lake file or folder, which it
@@ -595,9 +481,11 @@ fn failure(why: TiberiusError) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use tiberius::ColumnType;
     use tiberius::numeric::Numeric;
     use tiberius::time::{Date, DateTime, DateTime2, DateTimeOffset, Time};
 
+    use super::cell::decimal;
     use super::*;
 
     #[test]

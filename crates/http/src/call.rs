@@ -160,7 +160,7 @@ impl Fetch {
                 let header = Secret::new(format!("Bearer {}", token.expose()));
                 Some(Box::new(move |_| Ok(header.clone())))
             } else if let Some(resource) = &self.az {
-                let resource = resource.trim().trim_end_matches("/.default").to_owned();
+                let resource = crate::pin::normalize(resource);
                 Some(Box::new(move |fresh| {
                     let token = ctx.az_token(&resource, fresh)?;
                     Ok(Secret::new(format!("Bearer {}", token.expose())))
@@ -222,7 +222,7 @@ impl Fetch {
             headers,
             secret_headers,
             mint,
-            az: self.az.clone(),
+            az: self.az.as_deref().map(crate::pin::normalize),
             tls,
             query: Vec::new(),
         })

@@ -217,14 +217,16 @@ impl Config {
                 .find_map(|suffix| key.strip_suffix(suffix))
                 .unwrap_or(&key)
                 .to_owned();
-            for sibling in [
-                stem.clone(),
-                format!("{stem}_env"),
-                format!("{stem}_cmd"),
-                format!("{stem}_kv"),
-            ] {
-                if sibling != key {
-                    section.remove(&sibling);
+            if crate::secret::sensitive_key(&stem) || stem == "pat" {
+                for sibling in [
+                    stem.clone(),
+                    format!("{stem}_env"),
+                    format!("{stem}_cmd"),
+                    format!("{stem}_kv"),
+                ] {
+                    if sibling != key {
+                        section.remove(&sibling);
+                    }
                 }
             }
             section.insert(key, value);
@@ -275,7 +277,9 @@ impl Config {
     pub(crate) fn policy(&self, name: &str) -> Result<Option<Policy>> {
         let prefix = env_prefix(name);
         if let Some((variable, _)) = self.env.iter().find(|(variable, _)| {
-            matches!(variable.strip_prefix(&prefix), Some("READ_ONLY" | "POLICY"))
+            variable.strip_prefix(&prefix).is_some_and(|rest| {
+                rest.eq_ignore_ascii_case("read_only") || rest.eq_ignore_ascii_case("policy")
+            })
         }) {
             return Err(read_only_variable(variable));
         }
@@ -324,6 +328,32 @@ impl Config {
                 .trim(),
         };
         (!value.is_empty()).then(|| value.to_owned())
+    }
+
+    /// The four credential forms (`KEY`, `KEY_env`, `KEY_cmd`, `KEY_kv`) under
+    /// `[core]`, where any `AGENT_CLI_CORE_<KEY>*` variable replaces the
+    /// file's other forms for that credential.
+    pub(crate) fn core_credential(&self, stem: &str) -> [Option<String>; 4] {
+        let forms = [
+            stem.to_owned(),
+            format!("{stem}_env"),
+            format!("{stem}_cmd"),
+            format!("{stem}_kv"),
+        ];
+        let env_value = |key: &str| {
+            let variable = format!("{}{}", env_prefix("core"), key.to_ascii_uppercase());
+            self.env
+                .iter()
+                .find(|(name, _)| *name == variable)
+                .map(|(_, value)| value.trim())
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        let from_env: [Option<String>; 4] = forms.each_ref().map(|k| env_value(k));
+        if from_env.iter().any(Option::is_some) {
+            return from_env;
+        }
+        forms.map(|k| self.core(&k))
     }
 
     /// The merged file, when it could be read.

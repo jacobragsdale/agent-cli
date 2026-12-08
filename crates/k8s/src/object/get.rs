@@ -45,7 +45,7 @@ fn object_get(ctx: &Ctx, args: ObjectGetArgs) -> Result<ObjectDetail> {
         args.at.named_cluster(ctx, &args.object)?
     };
     let qualified = kind.qualified();
-    let secret = kind.kind == "Secret" && kind.api_version == "v1";
+    let secret = kind.kind == "Secret";
     if args.yaml && secret {
         return Err(Failure::usage("a Secret's YAML holds its values, so --yaml is refused for it")
             .hint(format!(

@@ -179,6 +179,14 @@ pub(crate) fn merge(base: &mut Table, over: Table) {
             }
         }
     }
+    // `policy` and `read_only` are two spellings of one setting: a later
+    // layer setting one replaces the earlier layer's other spelling instead
+    // of leaving both to disagree.
+    if over.contains_key("policy") && !over.contains_key("read_only") {
+        base.remove("read_only");
+    } else if over.contains_key("read_only") && !over.contains_key("policy") {
+        base.remove("policy");
+    }
     for (key, value) in over {
         match (base.get_mut(&key), value) {
             (Some(Value::Table(old)), Value::Table(new)) => merge(old, new),
