@@ -215,25 +215,20 @@ mod tests {
     }
 
     #[test]
-    fn a_paused_deployment_is_exit_5_at_once_for_a_wait_or_a_restart() {
-        for argv in [
-            &["k8s", "deployment", "wait", "paused-api"][..],
-            &["k8s", "deployment", "restart", "paused-api", "--yes"][..],
-        ] {
-            let outcome = run(argv);
-            assert_eq!(outcome.code, 5, "{outcome:?}");
-            assert!(
-                outcome.stderr.contains("paused-api is paused"),
-                "{}",
-                outcome.stderr
-            );
-            assert!(
-                outcome
-                    .stderr
-                    .contains("hint: kubectl rollout resume deployment/paused-api"),
-                "{}",
-                outcome.stderr
-            );
-        }
+    fn a_paused_deployment_is_exit_5_at_once_for_a_wait() {
+        let outcome = run(&["k8s", "deployment", "wait", "paused-api"]);
+        assert_eq!(outcome.code, 5, "{outcome:?}");
+        assert!(
+            outcome.stderr.contains("paused-api is paused"),
+            "{}",
+            outcome.stderr
+        );
+        assert!(
+            outcome.stderr.contains(
+                "hint: agent-cli k8s kubectl run --cluster qa -- rollout resume deployment/paused-api -n dev"
+            ),
+            "{}",
+            outcome.stderr
+        );
     }
 }

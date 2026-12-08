@@ -99,7 +99,7 @@ pub(crate) fn target(id: &str) -> Option<Target> {
 /// a view link holding the id percent-encoded in one segment. A blade after
 /// the id (`/overview`, `/subnets`) is dropped: an id has the type and the
 /// name in pairs.
-fn portal(raw: &str) -> Option<String> {
+pub(crate) fn portal(raw: &str) -> Option<String> {
     let fragment = raw.split_once('#')?.1;
     for segment in fragment.split('/') {
         let decoded = decode(segment);
@@ -143,6 +143,10 @@ pub(crate) struct Lookup<'a> {
     pub list: &'a str,
     /// What takes one of several ids: `net vnet get`.
     pub get: &'a str,
+    /// An id in a subscription `[azure] subscriptions` leaves out is read,
+    /// with a note, rather than refused: an explicit id (a hub vnet, a shared
+    /// DNS zone) is a choice the allowlist exists to make for names.
+    pub foreign: bool,
 }
 
 /// The id `raw` names: an id, an ARM URL, a portal link, else a name found by
@@ -212,6 +216,7 @@ pub(crate) fn any(ctx: &Ctx, azure: &Azure, raw: &str, group: Option<&str>) -> R
         subscription: None,
         list: "arm resource list",
         get: "arm resource get",
+        foreign: false,
     };
     resolve(ctx, azure, raw, &lookup)
 }
@@ -256,12 +261,13 @@ fn agree(ctx: &Ctx, azure: &Azure, lookup: &Lookup, target: &Target) -> Result<(
         ))
         .into());
     }
-    let allowed = &azure.subscriptions;
-    if allowed.iter().any(|guid| !guid.trim().is_empty())
-        && !allowed
-            .iter()
-            .any(|guid| guid.trim().eq_ignore_ascii_case(held))
-    {
+    if !allowed(azure, held) {
+        if lookup.foreign {
+            ctx.note(format!(
+                "[{held} is outside [azure] subscriptions; read because the id names it]"
+            ));
+            return Ok(());
+        }
         return Err(Failure::usage(format!(
             "[azure] subscriptions leaves out {held}, which holds {}",
             target.id
@@ -270,6 +276,17 @@ fn agree(ctx: &Ctx, azure: &Azure, lookup: &Lookup, target: &Target) -> Result<(
         .into());
     }
     Ok(())
+}
+
+/// Whether `[azure] subscriptions` (empty: every one) holds `guid`.
+pub(crate) fn allowed(azure: &Azure, guid: &str) -> bool {
+    let named: Vec<&str> = azure
+        .subscriptions
+        .iter()
+        .map(|held| held.trim())
+        .filter(|held| !held.is_empty())
+        .collect();
+    named.is_empty() || named.iter().any(|held| held.eq_ignore_ascii_case(guid))
 }
 
 /// The one resource called `name` within the lookup, or exit 4 (none) or 2
@@ -321,7 +338,7 @@ const PROVIDERS_API: &str = "2021-04-01";
 
 /// The newest api-version without a suffix that the provider lists for the
 /// type, cached for `[azure] refresh`, and whether only previews were there.
-fn api_version(ctx: &Ctx, azure: &Azure, target: &Target) -> Result<(String, bool)> {
+pub(crate) fn api_version(ctx: &Ctx, azure: &Azure, target: &Target) -> Result<(String, bool)> {
     let Some(namespace) = &target.namespace else {
         let fixed = if target.group.is_some() {
             GROUPS_API

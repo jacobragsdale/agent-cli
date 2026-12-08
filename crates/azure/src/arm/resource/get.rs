@@ -1,5 +1,7 @@
 //! `arm resource get`: ARM `GET {id}` for any resource type, at the newest
 //! stable api-version its provider lists, so no type needs code of its own.
+//! A full id outside `[azure] subscriptions` is read with a note: a hub vnet
+//! or a shared DNS zone lives in a subscription nobody lists.
 
 use agent_cli_core::{Ctx, command};
 use anyhow::Result;
@@ -33,6 +35,7 @@ fn resource_get(ctx: &Ctx, args: ResourceGetArgs) -> Result<Value> {
         subscription: args.subscription.as_deref(),
         list: &list,
         get: "arm resource get",
+        foreign: true,
     };
     fetch(ctx, &azure, &args.resource, &lookup).map(|(_, value)| value)
 }
@@ -198,7 +201,8 @@ mod tests {
     }
 
     #[test]
-    fn an_id_the_flags_or_the_allowlist_disagree_with_is_a_usage_error() {
+    fn an_id_the_flags_disagree_with_is_a_usage_error_and_one_outside_the_allowlist_is_read_with_a_note()
+     {
         let vnet = rg("/providers/Microsoft.Network/virtualNetworks/vnet-contoso-prod");
         let (outcome, transport) = azure(
             &[crate::ARM],
@@ -208,13 +212,33 @@ mod tests {
         assert_eq!(outcome.code, 2, "{outcome:?}");
         assert!(transport.sent().is_empty());
 
+        let hub = "[azure]\nsubscriptions = \"00000000-0000-4000-8000-000000000002\"\n";
         let (outcome, transport) = azure_with(
             &[crate::ARM],
             &["arm", "resource", "get", &vnet],
-            vec![],
-            "[azure]\nsubscriptions = \"00000000-0000-4000-8000-000000000002\"\n",
+            vec![
+                provider("virtualNetworks", &["2024-05-01"]),
+                Answer::json(&json!({ "id": vnet })),
+            ],
+            hub,
         );
-        assert_eq!(outcome.code, 2, "{outcome:?}");
+        assert_eq!(outcome.code, 0, "an explicit id is read: {outcome:?}");
+        assert!(
+            outcome
+                .stderr
+                .contains(&format!("[{SUB} is outside [azure] subscriptions")),
+            "{}",
+            outcome.stderr
+        );
+        assert_eq!(transport.sent().len(), 2);
+
+        let (outcome, transport) = azure_with(
+            &[crate::ARM],
+            &["arm", "resource", "diff", &vnet, &vnet],
+            vec![],
+            hub,
+        );
+        assert_eq!(outcome.code, 2, "only get reads outside: {outcome:?}");
         assert!(outcome.stderr.contains("leaves out"), "{}", outcome.stderr);
         assert!(transport.sent().is_empty());
 

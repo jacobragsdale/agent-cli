@@ -3,7 +3,6 @@
 //! VolumeAttachment says it is attached to. `pvc get` prints the same row.
 
 pub(crate) mod get;
-pub(crate) mod list;
 
 use schemars::JsonSchema;
 use serde::Serialize;

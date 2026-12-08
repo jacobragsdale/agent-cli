@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::kubectl::{At, Target, items, non_empty};
+use crate::kubectl::{At, Target, both, items, non_empty};
 use crate::pod::{status_word, strings};
 use crate::shape::{Condition, EventRow, conditions, newest};
 
@@ -51,22 +51,37 @@ pub struct NodePod {
 
 fn node_get(ctx: &Ctx, args: NodeGetArgs) -> Result<NodeDetail> {
     let (target, name) = args.at.named_cluster(ctx, &args.node)?;
-    let item = target.json(ctx, &["get", "node", &name, "-o", "json"])?;
     let selector = format!("spec.nodeName={name}");
-    let listed = target.json(
-        ctx,
-        &[
-            "get",
-            "pods",
-            "-o",
-            "json",
-            "--all-namespaces",
-            "--field-selector",
-            &selector,
-        ],
-    )?;
+    // Four reads that need only the node's name: two at a time each side.
+    let ((item, listed), (used, events)) = both(
+        || {
+            both(
+                || target.json(ctx, &["get", "node", &name, "-o", "json"]),
+                || {
+                    target.json(
+                        ctx,
+                        &[
+                            "get",
+                            "pods",
+                            "-o",
+                            "json",
+                            "--all-namespaces",
+                            "--field-selector",
+                            &selector,
+                        ],
+                    )
+                },
+            )
+        },
+        || {
+            both(
+                || top(ctx, &target, &["node", &name]).unwrap_or_default(),
+                || events(ctx, &target, &name),
+            )
+        },
+    );
+    let (item, listed) = (item?, listed?);
     let pods: Vec<&Value> = items(&listed).filter(|pod| holds(pod)).collect();
-    let used = top(ctx, &target, &["node", &name]).unwrap_or_default();
     let node = row(&target, &item, &pods, used.get(&name));
     let vm = vm(&item).map(str::to_owned);
     if node.needs_attention() {
@@ -111,7 +126,7 @@ fn node_get(ctx: &Ctx, args: NodeGetArgs) -> Result<NodeDetail> {
                 }
             })
             .collect(),
-        events: events(ctx, &target, &name),
+        events,
         node,
     })
 }

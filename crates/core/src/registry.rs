@@ -81,6 +81,8 @@ const IDENTITY_FLAGS: &[&str] = &[
 /// synonyms for pod and logs, dd resources. `history`: kv's secret versions,
 /// ado's work item history. `table`: sql's objects, lake's Parquet tables.
 /// `package`: sql's Oracle packages, keeper's PyPI and generic packages.
+/// `alert`: dd's monitors, Azure Monitor's fired alerts. `rest`: http's
+/// requests to any URL, arm's calls to Azure's own APIs.
 pub const SHARED_WORDS: &[&str] = &[
     "task",
     "container",
@@ -89,6 +91,8 @@ pub const SHARED_WORDS: &[&str] = &[
     "table",
     "package",
     "request",
+    "alert",
+    "rest",
 ];
 
 /// The longest status line the overview shows for a domain; longer ones are

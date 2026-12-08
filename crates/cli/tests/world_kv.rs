@@ -154,3 +154,33 @@ fn the_staging_vault_differs_from_prods_by_names_and_values_never_shown() {
     );
     assert!(!vaults.to_string().contains("stand-in"), "{vaults}");
 }
+
+/// An update reads the one secret it adds a version to, not the vault.
+#[test]
+fn an_update_plans_its_put_after_reading_only_its_own_secret() {
+    let file = std::env::temp_dir().join(format!("world-kv-update-{}", std::process::id()));
+    std::fs::write(&file, "n3w-world-value").unwrap();
+    let planned = world::agent_cli(&[
+        "kv",
+        "secret",
+        "update",
+        "kv-contoso-prod/worker-db-password",
+        "--value-file",
+        file.to_str().unwrap(),
+        "--dry-run",
+    ]);
+    std::fs::remove_file(&file).ok();
+    assert_eq!(planned.code, 0, "{}", planned.stderr);
+    assert!(
+        planned
+            .stdout
+            .contains("/secrets/worker-db-password?api-version=7.4"),
+        "{}",
+        planned.stdout
+    );
+    assert!(
+        !planned.stdout.contains("n3w-world-value"),
+        "{}",
+        planned.stdout
+    );
+}

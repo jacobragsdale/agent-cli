@@ -6,7 +6,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::kubectl::{At, Target, items, non_empty};
+use crate::kubectl::{At, Target, both, items, non_empty};
 use crate::pod::status_word;
 use crate::shape::{EventRow, events_for, selects};
 
@@ -61,10 +61,13 @@ pub struct Port {
 
 fn service_get(ctx: &Ctx, args: ServiceGetArgs) -> Result<ServiceDetail> {
     let (target, name) = args.at.named(ctx, &args.service)?;
-    let item = target.json(ctx, &["get", "service", &name, "-o", "json"])?;
     // ponytail: reads every pod and slice in the namespace in one call; a
     // `-l` call per kind if a namespace holds thousands.
-    let listed = target.json(ctx, &["get", "endpointslices,pods", "-o", "json"])?;
+    let (item, listed) = both(
+        || target.json(ctx, &["get", "service", &name, "-o", "json"]),
+        || target.json(ctx, &["get", "endpointslices,pods", "-o", "json"]),
+    );
+    let (item, listed) = (item?, listed?);
     let selector = selector(&item);
     let wanted = serde_json::json!({"matchLabels": item["spec"]["selector"]});
     let pods: Vec<&Value> = items(&listed)

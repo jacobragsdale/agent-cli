@@ -11,8 +11,8 @@ an allowlist in row order), `refresh` (cache seconds, 300), `parallel` (8).
 No credential: `az_token(ctx, resource, fresh)` per audience. Tokens go only
 to `management.azure.com`, `*.vault.azure.net`, `*.azurecr.io`,
 `*.search.windows.net`, an account in reach's `*.dfs.core.windows.net`,
-`graph.microsoft.com`, checked on every URL. An allowlist that reaches
-nothing is an error, never an empty answer.
+`graph.microsoft.com`, `api.loganalytics.io` (`arm rest`: `Plane`),
+checked on every URL. An allowlist reaching nothing is an error.
 
 ## Where things are (`src/`)
 A command is `<domain>/<resource>/<verb>.rs`. Each domain's module doc
@@ -29,9 +29,10 @@ A command is `<domain>/<resource>/<verb>.rs`. Each domain's module doc
 - `aks/mod.rs`: a cluster's name, ARM id or portal link; `locate`.
 - `aisearch/mod.rs`: `Search`, the door; ids in `aisearch/refs.rs`.
 - `arm/mod.rs`: `subscriptions`, `scope`, `quote`, `of_type`, `scrub`.
-  `arm/resource/mod.rs`: `resolve`, `any`, `fetch`. `arm/role/mod.rs`:
-  `assignments`.
-  `arm/identity/mod.rs`: `federated` (a subject as a serviceaccount id).
+  `arm/resource/mod.rs`: `resolve`, `any`, `fetch`, `api_version`.
+  `arm/role/mod.rs`: `assignments`. `arm/identity/mod.rs`: `federated`.
+  `arm/rest/mod.rs`: `Plane`, `locate`, `classify`, `settle`.
+  `arm/workspace/mod.rs`: `chosen`. `arm/log/mod.rs`: `objects`, `said`.
 - `net/mod.rs`: `Place`, `read`, `found`, `leaf`, `usages`, `rule`.
 - `lake/mod.rs`: ids `account/container/path` (`Ref`, also abfss, wasbs,
   https and azure URLs); `Lake`, the door. `lake/parquet.rs`: `footers`.
@@ -47,8 +48,8 @@ Facts in `fixtures/world/facts/<domain>.md`; world checks
 `kubelogin` (token: `token@<resource>`).
 
 ## Quirks
-- Only `kv secret get` (a `Reveal`) returns a value; entra never asks
-  Graph for a secret or certificate's bytes.
+- Only `kv secret get` and `arm rest run --reveal` print a secret; entra
+  never asks Graph for a secret or certificate's bytes.
 - `VERIFY(work)` marks API behaviour no live call has confirmed yet.
 
 ## Never needed

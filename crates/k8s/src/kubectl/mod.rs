@@ -2,18 +2,26 @@
 //! run and its errors read, and the readers of kubectl's JSON.
 
 use std::process::Command;
+use std::time::Instant;
 
-use agent_cli_core::{Ctx, Effect, Exit, Failure, Output, pick};
+use agent_cli_core::{Ctx, Exit, Failure, Output, pick};
 use anyhow::{Context, Result, bail};
-use schemars::JsonSchema;
-use serde::Serialize;
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-/// The bound on one request to the API server. The command's deadline bounds
-/// the whole call, credential plugin included.
-const REQUEST_TIMEOUT: &str = "--request-timeout=10s";
+/// The bound on one request to the API server: what is left of the
+/// command's deadline, rounded down to ten seconds so kubectl gives up (and
+/// says why) before the deadline kills it, never under five. The deadline
+/// bounds the whole call, credential plugin included.
+pub(crate) fn request_timeout(deadline: Instant) -> String {
+    let left = deadline.saturating_duration_since(Instant::now()).as_secs();
+    format!("--request-timeout={}s", (left / 10 * 10).max(5))
+}
+
+pub(crate) mod raw;
+pub(crate) mod run;
+pub(crate) mod scrub;
 
 pub(crate) use crate::scope::{Scope, scopes};
 
@@ -36,6 +44,8 @@ pub(crate) struct Target {
     pub(crate) namespace: Option<String>,
     /// A node, a PV, a CRD: no namespace flag, and ids are `cluster/name`.
     pub(crate) cluster_scoped: bool,
+    /// The command's, which sizes each call's `--request-timeout`.
+    pub(crate) deadline: Instant,
 }
 
 impl At {
@@ -99,6 +109,7 @@ impl At {
             context: scope.context().to_owned(),
             namespace: None,
             cluster_scoped: true,
+            deadline: ctx.deadline(),
         })
     }
 
@@ -155,7 +166,7 @@ impl At {
         }
     }
 
-    fn scope(&self, ctx: &Ctx) -> Result<Scope> {
+    pub(crate) fn scope(&self, ctx: &Ctx) -> Result<Scope> {
         let scopes = scopes(ctx.config())?;
         if scopes.is_empty() {
             return Err(Failure::setup(format!("no [[k8s.scope]] in {}", ctx.config().path().display()))
@@ -184,21 +195,11 @@ impl At {
     fn resolve(&self, ctx: &Ctx, single: bool) -> Result<Target> {
         let scope = self.scope(ctx)?;
         let listed = &scope.namespaces;
+        // The scope's namespaces are defaults, not walls: an agent may read
+        // kube-system or ingress-nginx where the app's own are listed, and
+        // the scope's policy still decides what a change meets.
         let namespace = match (&self.namespace, listed.as_slice()) {
-            (Some(wanted), []) => Some(wanted.clone()),
-            (Some(wanted), _) if listed.contains(wanted) => Some(wanted.clone()),
-            (Some(wanted), _) => {
-                return Err(Failure::usage(format!(
-                    "namespace {wanted:?} is not in scope {}; --namespace takes one of: {}",
-                    scope.name,
-                    listed.join(", ")
-                ))
-                .hint(format!(
-                    "add it to the namespaces of [[k8s.scope]] {:?}",
-                    scope.name
-                ))
-                .into());
-            }
+            (Some(wanted), _) => Some(wanted.clone()),
             (None, [only]) => Some(only.clone()),
             (None, []) if !single => None,
             (None, []) => {
@@ -222,12 +223,13 @@ impl At {
             context: scope.context().to_owned(),
             namespace,
             cluster_scoped: false,
+            deadline: ctx.deadline(),
         })
     }
 }
 
 impl Target {
-    /// `kubectl --context C --request-timeout=10s <args> -n NS` (or
+    /// `kubectl --context C --request-timeout=Ns <args> -n NS` (or
     /// `--all-namespaces`), the namespace before any `--`: after it, `exec`
     /// would hand `-n` to the command in the pod.
     pub(crate) fn kubectl(&self, args: &[&str]) -> Command {
@@ -238,7 +240,8 @@ impl Target {
         );
         let mut command = program("kubectl");
         command
-            .args(["--context", &self.context, REQUEST_TIMEOUT])
+            .args(["--context", &self.context])
+            .arg(request_timeout(self.deadline))
             .args(own);
         match &self.namespace {
             _ if self.cluster_scoped => &mut command,
@@ -259,12 +262,6 @@ impl Target {
             anyhow::bail!("kubectl answered with nothing, which is not an empty list");
         }
         serde_json::from_str(&text).context("kubectl answered with something other than JSON")
-    }
-
-    /// A change under `effect`, which core enforces: a destructive one
-    /// needs --yes.
-    pub(crate) fn write(&self, ctx: &Ctx, effect: Effect, args: &[&str]) -> Result<String> {
-        finished(ctx.write(effect, self.kubectl(args))?)
     }
 
     /// The namespace a row carries: only when the listing spans several, where
@@ -379,6 +376,46 @@ fn is_klog(line: &str) -> bool {
         && characters.next() == Some(' ')
 }
 
+/// Two reads that need nothing from each other, run at once: each is a
+/// kubectl start-up and a round trip.
+pub(crate) fn both<A: Send, B: Send>(
+    first: impl FnOnce() -> A + Send,
+    second: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    std::thread::scope(|threads| {
+        let first = threads.spawn(first);
+        let second = second();
+        let first = first
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (first, second)
+    })
+}
+
+/// A join's optional half: what RBAC refuses becomes a note and nothing,
+/// so the object itself still prints; any other failure stays one.
+pub(crate) fn unless_forbidden<T>(ctx: &Ctx, what: &str, read: Result<T>) -> Result<Option<T>> {
+    match read {
+        Ok(read) => Ok(Some(read)),
+        Err(error) if format!("{error:#}").contains("(Forbidden)") => {
+            ctx.note(format!("[{what} not read: RBAC forbids it; shown without]"));
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// One listing's items after another's, as a single `List`.
+pub(crate) fn merged(first: Value, second: Option<Value>) -> Value {
+    let mut all: Vec<Value> = Vec::new();
+    for listed in std::iter::once(first).chain(second) {
+        if let Value::Array(held) = listed["items"].clone() {
+            all.extend(held);
+        }
+    }
+    serde_json::json!({"kind": "List", "items": all})
+}
+
 pub(crate) fn items(listed: &Value) -> impl Iterator<Item = &Value> {
     listed["items"].as_array().into_iter().flatten()
 }
@@ -430,7 +467,7 @@ pub(crate) fn digest(image_id: &Value) -> Option<String> {
 
 /// What made the pod, as `Kind/name`. A ReplicaSet named after a
 /// pod-template hash is a Deployment's, and is reported as that Deployment,
-/// which is the name `k8s deployment restart` takes; a Job named after its
+/// which is the name `k8s deployment get` takes; a Job named after its
 /// schedule is a CronJob's, and is reported as that CronJob.
 // ponytail: a ReplicaSet with no hash label stays a ReplicaSet, and a Job
 // made by hand from a CronJob (`create job --from`) keeps its own name.
@@ -473,40 +510,6 @@ pub(crate) fn owned_by(item: &Value, kind: &str, name: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|owner| owner["kind"] == kind && owner["name"] == name)
-}
-
-/// What a change did, as kubectl said it.
-#[derive(Debug, Serialize, JsonSchema)]
-pub struct Changed {
-    cluster: String,
-    namespace: String,
-    /// pod/NAME, deployment/NAME…
-    object: String,
-    /// kubectl's own line: `pod "x" deleted`.
-    said: String,
-    /// After a scale.
-    replicas: Option<u32>,
-    /// Before a scale.
-    previous: Option<i64>,
-}
-
-impl Changed {
-    pub(crate) fn new(
-        target: &Target,
-        object: String,
-        said: &str,
-        replicas: Option<u32>,
-        previous: Option<i64>,
-    ) -> Self {
-        Self {
-            cluster: target.scope.clone(),
-            namespace: target.namespace.clone().unwrap_or_default(),
-            object,
-            said: said.trim().to_owned(),
-            replicas,
-            previous,
-        }
-    }
 }
 
 /// How many bytes a base64 string decodes to, without decoding it.
@@ -576,8 +579,8 @@ mod tests {
             "kube-system",
         ]);
         assert_eq!(
-            outcome.code, 2,
-            "a namespace outside the scope is refused: {outcome:?}"
+            outcome.code, 0,
+            "a namespace the scope does not list is a default, not a wall: {outcome:?}"
         );
 
         let outcome = k8s(&["k8s", "pod", "list", "--cluster", "nope"]);

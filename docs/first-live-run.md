@@ -135,11 +135,15 @@ server names never go into this public repository. Replace them with `contoso`-s
    - `agent-cli k8s secret get NAME KEY --fields value --output /tmp/k.txt`
      should save a value that matches `kubectl get secret … | base64 -d`.
 8. **Changes. Use a non-production namespace only.**
-   - Delete one pod of a deployment with `pod delete POD --yes`. A new pod
-     should appear, and the command should return without waiting.
-   - Run `deployment restart NAME --yes`. The deployment should roll.
-   - Run `deployment scale NAME --replicas N --yes`. `previous` should be
-     the old count. Scale it back afterwards.
+   - Delete one pod of a deployment with
+     `agent-cli k8s kubectl run --yes -- delete pod POD`. A new pod should
+     appear.
+   - Run `agent-cli k8s kubectl run -- rollout restart deployment/NAME`. The
+     deployment should roll.
+   - Run `agent-cli k8s kubectl run -- scale deployment/NAME --replicas=N`,
+     then scale it back.
+   - Run `agent-cli k8s kubectl run -- get secrets -o yaml`: every value
+     should print as `*** (N bytes)`.
 9. **Wrong on purpose.**
    - A scope whose context does not exist should exit 3 with "does not
      exist".

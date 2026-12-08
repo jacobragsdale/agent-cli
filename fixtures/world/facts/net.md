@@ -7,7 +7,8 @@ when you add a fact.
 - `vnet-contoso-prod` (rg-contoso-prod, westeurope) is `10.1.0.0/16`, uses
   Azure's DNS, and is peered (`to-hub`, Connected, forwarded traffic allowed)
   with `vnet-contoso-hub` (`10.100.0.0/16`) in the connectivity subscription
-  `…5b02`, which `[azure] subscriptions` leaves out.
+  `…5b02`, which `[azure] subscriptions` leaves out; `arm resource get` on
+  its full id still reads it, with a note (facts/arm.md).
 - Subnet `aks` (`10.1.0.0/22`) holds the cluster's nodes: six IPs used of
   1019, three per pool's scale set (`aks-system-31415926-vmss`,
   `aks-user-27182818-vmss` in the node group), so `net subnet get` names

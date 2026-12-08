@@ -2,7 +2,9 @@
 //! starts a pod inside the cluster that runs the words after `--` (kubectl
 //! and helm are in its image), so it reaches a private API server that this
 //! machine, such as a WSL shell off the VPN, cannot. The answer is polled
-//! from `commandResults` until it ends or the deadline does.
+//! from `commandResults` until it ends or the deadline does. A cluster with
+//! local accounts off takes only Entra sign-ins, so the command carries a
+//! token for the AKS AAD server app, as `az aks command invoke` sends one.
 
 use std::time::Instant;
 
@@ -13,7 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::aks::{Place, locate};
-use crate::client::{ARM, bearer, settle, stamp, text};
+use crate::client::{ARM, az_token, bearer, settle, stamp, text};
 use crate::config::Azure;
 
 #[derive(clap::Args)]
@@ -46,6 +48,10 @@ pub struct CommandResult {
     /// The last `--tail` lines of its output.
     logs: Option<String>,
 }
+
+/// The AKS AAD server app: the audience of every Entra token a cluster's
+/// API server takes.
+const AKS_SERVER_APP: &str = "6dae42f8-4368-4678-94ff-3960e28e3630";
 
 /// The words as one shell line: AKS takes a string.
 // VERIFY(work): that AKS runs `command` through a shell, so quotes matter.
@@ -80,12 +86,17 @@ fn command_run(ctx: &Ctx, args: CommandRunArgs) -> Result<CommandResult> {
     let azure = Azure::load(ctx)?;
     let (located, _) = locate(ctx, &azure, &args.cluster, &args.place)?;
     let line = shell_line(&args.argv);
-    // VERIFY(work): whether a cluster with local accounts off needs
-    // `clusterToken` (az sends one for the AKS AAD server app) or takes the
-    // ARM token's RBAC alone.
+    let mut body = json!({ "command": line });
+    let cluster = located.get(ctx, "")?;
+    // VERIFY(work): that a cluster with local accounts on runs the command
+    // with its own admin credential and needs no clusterToken, as az skips it.
+    if cluster["properties"]["disableLocalAccounts"] == true {
+        // The plan masks it: `clusterToken` is a secret's name.
+        body["clusterToken"] = json!(az_token(ctx, AKS_SERVER_APP, false)?.expose());
+    }
     let mint = bearer(ctx, ARM);
     let request = Request::new(Method::Post, located.url("/runCommand"))
-        .json(json!({ "command": line }))
+        .json(body)
         .auth(&mint);
     // VERIFY(work): a 202 with a Location of
     // `…/commandResults/ID?api-version=…`, which answers 202 while the pod
@@ -168,6 +179,11 @@ mod tests {
         )
     }
 
+    /// The cluster's GET, with local accounts off or on.
+    fn cluster(local_off: bool) -> Answer {
+        Answer::json(&json!({"id": AKS_ID, "properties": {"disableLocalAccounts": local_off}}))
+    }
+
     fn argv(extra: &[&str]) -> Vec<String> {
         let mut argv: Vec<String> = [
             "aks", "command", "run", AKS_ID, "--yes", "--tail", "2", "--",
@@ -208,6 +224,7 @@ mod tests {
             &[AKS],
             &argv,
             vec![
+                cluster(false),
                 Answer::status(202, "")
                     .with_header("Location", &location)
                     .with_header("Retry-After", "1"),
@@ -227,29 +244,33 @@ mod tests {
         );
         let sent = transport.sent();
         assert_eq!(
-            sent[0].url,
+            sent[1].url,
             format!("https://management.azure.com{AKS_ID}/runCommand?api-version=2026-07-01")
         );
-        assert_eq!(sent[0].body, Some(json!({"command": "kubectl get nodes"})));
-        assert_eq!(sent[2].url, location);
+        assert_eq!(sent[1].body, Some(json!({"command": "kubectl get nodes"})));
+        assert_eq!(sent[3].url, location);
     }
 
     #[test]
     fn a_failing_command_prints_its_result_and_exits_1() {
         let argv = argv(&["kubectl", "get", "pods", "-n", "nope"]);
         let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
-        let (outcome, _) = azure(
+        let (outcome, transport) = azure(
             &[AKS],
             &argv,
-            vec![result(
-                "succeeded",
-                1,
-                "No resources found in nope namespace.",
-            )],
+            vec![
+                cluster(true),
+                result("succeeded", 1, "No resources found in nope namespace."),
+            ],
         );
         assert_eq!(outcome.code, 1, "{outcome:?}");
         assert_eq!(outcome.json()["exit_code"], 1);
         assert!(outcome.stderr.contains("exited 1"), "{}", outcome.stderr);
+        assert_eq!(
+            transport.sent()[1].body.as_ref().unwrap()["clusterToken"],
+            "token@6dae42f8-4368-4678-94ff-3960e28e3630",
+            "local accounts off: the AKS server app's token goes with it"
+        );
     }
 
     #[test]
@@ -260,13 +281,14 @@ mod tests {
             &[AKS],
             &argv,
             vec![
+                cluster(false),
                 Answer::status(202, "")
                     .with_header("Location", "https://example.com/steal")
                     .with_header("Retry-After", "1"),
             ],
         );
         assert_eq!(outcome.code, 1, "{outcome:?}");
-        assert_eq!(transport.sent().len(), 1);
+        assert_eq!(transport.sent().len(), 2);
     }
 
     #[test]
@@ -276,9 +298,12 @@ mod tests {
             &[
                 "aks", "command", "run", AKS_ID, "--", "kubectl", "get", "pods",
             ],
-            vec![],
+            vec![cluster(true)],
         );
         assert_eq!(plans[0]["method"], "POST");
-        assert_eq!(plans[0]["body"], json!({"command": "kubectl get pods"}));
+        assert_eq!(
+            plans[0]["body"],
+            json!({"command": "kubectl get pods", "clusterToken": "***"})
+        );
     }
 }

@@ -5,7 +5,7 @@
 #[path = "common/world.rs"]
 mod world;
 
-use world::{agent_cli, follow, ok};
+use world::{follow, ok};
 
 const SUBNET: &str = "/subscriptions/00000000-0000-4000-8000-000000005b01/resourceGroups/rg-contoso-prod/providers/Microsoft.Network/virtualNetworks/vnet-contoso-prod/subnets/aks";
 
@@ -15,6 +15,23 @@ fn the_world_answers_what_a_trial_asks_of_aks() {
     let cluster = ok(&["aks", "cluster", "get", "aks-contoso-prod"]);
     assert_eq!(cluster["network"]["mode"], "overlay", "{cluster}");
     assert_eq!(cluster["workload_identity"], true);
+    assert!(
+        cluster["insights_workspace"]
+            .as_str()
+            .unwrap()
+            .ends_with("/workspaces/log-contoso-prod"),
+        "{cluster}"
+    );
+    assert!(
+        cluster["app_gateway"]
+            .as_str()
+            .unwrap()
+            .ends_with("/agw-contoso-prod")
+    );
+    assert_eq!(
+        cluster["control_plane_principal"],
+        "00000000-0000-4000-8000-00000000c001"
+    );
     assert_eq!(
         cluster["maintenance"][0]["schedule"]["weekly"]["dayOfWeek"],
         "Sunday"
@@ -65,23 +82,11 @@ fn the_world_answers_what_a_trial_asks_of_aks() {
 }
 
 #[test]
-fn a_pool_at_its_autoscaler_maximum_leads_to_the_cluster_events_and_refuses_a_count() {
+fn a_pool_at_its_autoscaler_maximum_leads_to_the_cluster_events() {
     let walked = follow(&["aks", "nodepool", "get", "aks-contoso-prod/user"]);
     let pool = walked[0].json();
     assert_eq!(pool["count"], 3, "{pool}");
     assert_eq!(pool["autoscale"]["max"], 3);
     assert_eq!(walked.len(), 2, "then k8s event list: {}", walked[0].stderr);
     assert_eq!(walked[1].code, 0, "{}", walked[1].stderr);
-
-    let refused = agent_cli(&[
-        "aks",
-        "nodepool",
-        "scale",
-        "aks-contoso-prod/user",
-        "--nodes",
-        "5",
-        "--yes",
-    ]);
-    assert_eq!(refused.code, 2, "{}", refused.stderr);
-    assert!(refused.stderr.contains("--max-count"), "{}", refused.stderr);
 }

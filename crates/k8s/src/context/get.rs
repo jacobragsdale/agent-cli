@@ -3,7 +3,7 @@ use anyhow::Result;
 use schemars::JsonSchema;
 use serde::Serialize;
 
-use crate::kubectl::{At, Target, finished, items, non_empty};
+use crate::kubectl::{At, Target, both, finished, items, non_empty};
 
 #[derive(clap::Args)]
 pub struct ContextGetArgs {
@@ -48,12 +48,6 @@ fn context_get(ctx: &Ctx, args: ContextGetArgs) -> Result<ContextDetail> {
         namespace: None,
     }
     .cluster_wide(ctx)?;
-    let version = target.json(ctx, &["version", "-o", "json"])?;
-    let failing = failing(ctx.read(target.kubectl(&["get", "--raw", "/readyz?verbose"]))?)
-        .unwrap_or_else(|error| {
-            ctx.note(format!("[health checks not read: {error:#}]"));
-            Vec::new()
-        });
     // kube-system is read whatever namespaces the scope names: it is the
     // cluster's own, and what this command is about.
     let system = Target {
@@ -61,7 +55,20 @@ fn context_get(ctx: &Ctx, args: ContextGetArgs) -> Result<ContextDetail> {
         cluster_scoped: false,
         ..target
     };
-    let listed = system.json(ctx, &["get", "nodes,services,daemonsets", "-o", "json"])?;
+    let ((version, health), listed) = both(
+        || {
+            both(
+                || system.json(ctx, &["version", "-o", "json"]),
+                || ctx.read(system.kubectl(&["get", "--raw", "/readyz?verbose"])),
+            )
+        },
+        || system.json(ctx, &["get", "nodes,services,daemonsets", "-o", "json"]),
+    );
+    let (version, listed) = (version?, listed?);
+    let failing = failing(health?).unwrap_or_else(|error| {
+        ctx.note(format!("[health checks not read: {error:#}]"));
+        Vec::new()
+    });
     let of = |kind: &'static str| items(&listed).filter(move |item| item["kind"] == kind);
     Ok(ContextDetail {
         version: non_empty(&version["serverVersion"]["gitVersion"]).map(str::to_owned),

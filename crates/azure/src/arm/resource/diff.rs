@@ -61,6 +61,7 @@ fn resource_diff(ctx: &Ctx, args: ResourceDiffArgs) -> Result<Diff> {
             subscription: None,
             list: &list,
             get: "arm resource diff",
+            foreign: false,
         };
         let (target, value) = fetch(ctx, &azure, raw, &lookup)?;
         Ok(Side::new(target.id, value))

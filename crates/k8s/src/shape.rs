@@ -16,7 +16,7 @@ use crate::kubectl::{Target, base64_decode, items, non_empty};
 
 /// The kinds with a list of their own, as kubectl's errors name them
 /// (plural), and the resource word of `agent-cli k8s RESOURCE list`.
-const CURATED: [(&str, &str); 22] = [
+const CURATED: [(&str, &str); 15] = [
     ("pods", "pod"),
     ("deployments", "deployment"),
     ("configmaps", "configmap"),
@@ -26,18 +26,11 @@ const CURATED: [(&str, &str); 22] = [
     ("ingresses", "ingress"),
     ("networkpolicies", "networkpolicy"),
     ("persistentvolumeclaims", "pvc"),
-    ("persistentvolumes", "pv"),
-    ("storageclasses", "storageclass"),
     ("statefulsets", "statefulset"),
     ("daemonsets", "daemonset"),
     ("jobs", "job"),
     ("cronjobs", "cronjob"),
-    ("horizontalpodautoscalers", "hpa"),
-    ("poddisruptionbudgets", "pdb"),
     ("nodes", "node"),
-    ("namespaces", "namespace"),
-    ("resourcequotas", "quota"),
-    ("limitranges", "quota"),
     ("serviceaccounts", "serviceaccount"),
 ];
 
@@ -279,7 +272,7 @@ pub(crate) fn hide_secret_values(item: &mut Value) -> BTreeMap<String, Option<Se
 
 /// The listing that shows what is there, for kubectl's `pods "x" not found`
 /// or `certificates.cert-manager.io "x" not found`: a curated kind's own
-/// list, else `k8s object list` of the resource as kubectl named it.
+/// list, else kubectl's own `get` of the resource as kubectl named it.
 pub(crate) fn listing_for(message: &str) -> Option<String> {
     let (before, _) = message.split_once(" \"")?;
     let resource = before.rsplit(' ').next()?;
@@ -290,7 +283,7 @@ pub(crate) fn listing_for(message: &str) -> Option<String> {
     }
     Some(match CURATED.iter().find(|(held, _)| *held == plural) {
         Some((_, kind)) => format!("agent-cli k8s {kind} list"),
-        None => format!("agent-cli k8s object list {resource}"),
+        None => format!("agent-cli k8s kubectl run -- get {resource}"),
     })
 }
 
@@ -314,7 +307,7 @@ mod tests {
         assert_eq!(
             hint("Error from server (NotFound): certificates.cert-manager.io \"x\" not found")
                 .as_deref(),
-            Some("agent-cli k8s object list certificates.cert-manager.io")
+            Some("agent-cli k8s kubectl run -- get certificates.cert-manager.io")
         );
         assert_eq!(
             hint("the server could not find the requested resource"),

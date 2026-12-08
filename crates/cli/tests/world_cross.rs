@@ -521,10 +521,15 @@ fn an_expired_secret_leads_from_the_alert_to_the_deployment_that_reads_it() {
     );
     let restart = agent_cli(&[
         "k8s",
-        "deployment",
-        "restart",
-        "prod/web/worker",
+        "kubectl",
+        "run",
+        "--cluster",
+        "prod",
         "--dry-run",
+        "--",
+        "rollout",
+        "restart",
+        "deployment/worker",
     ]);
     assert_eq!(restart.code, 0, "{}", restart.stderr);
     let wait = agent_cli(&["k8s", "deployment", "wait", "prod/web/worker"]);
@@ -718,20 +723,24 @@ fn a_vault_name_that_does_not_resolve_from_a_pod_leads_to_its_endpoint_without_a
         "{log}"
     );
 
+    let name = pod.rsplit('/').next().unwrap();
     let lookup = agent_cli(&[
         "k8s",
-        "pod",
+        "kubectl",
         "run",
-        pod,
-        "--yes",
         "--cluster",
         "prod",
+        "--",
+        "exec",
+        name,
+        "-c",
+        "billing-sync",
         "--",
         "nslookup",
         "kv-contoso-billing.vault.azure.net",
     ]);
     assert_eq!(lookup.code, 1, "{}", lookup.stderr);
-    let stdout = lookup.json()["stdout"].as_str().unwrap().to_owned();
+    let stdout = lookup.json()["text"].as_str().unwrap().to_owned();
     assert!(
         stdout.contains("canonical name = kv-contoso-billing.privatelink.vaultcore.azure.net.")
             && stdout.contains("NXDOMAIN"),
@@ -739,20 +748,24 @@ fn a_vault_name_that_does_not_resolve_from_a_pod_leads_to_its_endpoint_without_a
     );
     let working = ok(&[
         "k8s",
-        "pod",
+        "kubectl",
         "run",
-        pod,
-        "--yes",
         "--cluster",
         "prod",
+        "--",
+        "exec",
+        name,
+        "-c",
+        "billing-sync",
         "--",
         "nslookup",
         "kv-contoso-prod.vault.azure.net",
     ]);
     assert!(
-        working["stdout"]
+        working["text"]
             .as_str()
             .unwrap()
+            .trim_end()
             .ends_with("Address: 10.1.4.4"),
         "the other vault resolves privately from the same pod: {working}"
     );
@@ -898,23 +911,28 @@ fn pending_pods_lead_to_full_nodes_a_pool_at_its_maximum_and_an_hpa_at_its_own()
         walked[1].stdout
     );
 
-    let autoscalers = ok(&[
+    let hpa = ok(&[
         "k8s",
-        "hpa",
-        "list",
-        "--fields",
-        "id,max,current,conditions",
+        "kubectl",
+        "run",
         "--cluster",
         "prod",
+        "--",
+        "get",
+        "hpa",
+        "reports-api",
+        "-o",
+        "json",
     ]);
-    let hpa = &autoscalers[0];
-    assert_eq!(hpa["id"], "prod/web/reports-api");
-    assert_eq!(hpa["current"], hpa["max"]);
+    assert_eq!(hpa["status"]["currentReplicas"], hpa["spec"]["maxReplicas"]);
     assert!(
-        hpa["conditions"].as_array().unwrap().contains(
-            &json!({"type": "ScalingLimited", "status": "True", "reason": "TooManyReplicas",
-                "message": "the desired replica count is more than the maximum replica count"})
-        ),
+        hpa["status"]["conditions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|condition| {
+                condition["type"] == "ScalingLimited" && condition["reason"] == "TooManyReplicas"
+            }),
         "{hpa}"
     );
 }

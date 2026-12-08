@@ -267,7 +267,7 @@ A new command can take another command's queries. When one does, fix the
 words (summary, keywords, field names, the domain's `synonyms`) before
 touching the ranker, and never delete a query to pass. For example, k8s
 mapped "crash looping" to the field `restarts`, whose stem is the verb
-`restart`, so `k8s deployment restart` ranked first for "worker pod crash
+`restart`, so a restart command ranked first for "worker pod crash
 looping"; the synonym now points at `status` and `ready`.
 
 The gate also lists the labeled queries search called unanswerable (`unsure`):

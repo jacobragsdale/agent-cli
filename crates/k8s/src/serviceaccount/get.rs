@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::access::{AccessRow, rules};
-use crate::kubectl::{At, items};
+use crate::kubectl::{At, both, items, unless_forbidden};
 use crate::shape::{EventRow, events_in};
 
 use super::{ServiceAccountRow, row};
@@ -22,7 +22,7 @@ pub struct ServiceAccountGetArgs {
 pub struct ServiceAccountDetail {
     #[serde(flatten)]
     account: ServiceAccountRow,
-    /// What RBAC lets it do in its namespace, as `access list --as` lists it.
+    /// What RBAC lets it do in its namespace (`kubectl auth can-i --list --as`).
     can: Vec<AccessRow>,
     /// The five newest events about it, newest first.
     events: Vec<EventRow>,
@@ -30,8 +30,11 @@ pub struct ServiceAccountDetail {
 
 fn serviceaccount_get(ctx: &Ctx, args: ServiceAccountGetArgs) -> Result<ServiceAccountDetail> {
     let (target, name) = args.at.named(ctx, &args.account)?;
-    let item = target.json(ctx, &["get", "serviceaccount", &name, "-o", "json"])?;
-    let listed = target.json(ctx, &["get", "pods,events", "-o", "json"])?;
+    let (item, listed) = both(
+        || target.json(ctx, &["get", "serviceaccount", &name, "-o", "json"]),
+        || target.json(ctx, &["get", "pods,events", "-o", "json"]),
+    );
+    let (item, listed) = (item?, listed?);
     let pods: Vec<&Value> = items(&listed)
         .filter(|held| held["kind"] == "Pod")
         .collect();
@@ -41,7 +44,10 @@ fn serviceaccount_get(ctx: &Ctx, args: ServiceAccountGetArgs) -> Result<ServiceA
     let subject = format!("system:serviceaccount:{namespace}:{name}");
     Ok(ServiceAccountDetail {
         account,
-        can: rules(ctx, &target, Some(&subject))?,
+        // Listing another subject's rules needs impersonate, which many
+        // readers lack.
+        can: unless_forbidden(ctx, "what it may do", rules(ctx, &target, Some(&subject)))?
+            .unwrap_or_default(),
         events: events_in(&target, &listed, &item),
     })
 }

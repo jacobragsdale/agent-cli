@@ -435,6 +435,7 @@ pub(crate) fn named(ctx: &Ctx, azure: &Azure, raw: &str) -> Result<Registry> {
                 subscription: None,
                 list: "acr registry list",
                 get: "acr registry get",
+                foreign: false,
             },
         )?
     };

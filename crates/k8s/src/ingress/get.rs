@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::kubectl::{At, Target, items, non_empty};
+use crate::kubectl::{At, Target, both, items, merged, non_empty, unless_forbidden};
 use crate::service::{endpoints, ready};
 use crate::shape::{EventRow, events_for};
 
@@ -59,16 +59,19 @@ pub struct Tls {
 
 fn ingress_get(ctx: &Ctx, args: IngressGetArgs) -> Result<IngressDetail> {
     let (target, name) = args.at.named(ctx, &args.ingress)?;
-    let item = target.json(ctx, &["get", "ingress", &name, "-o", "json"])?;
-    let listed = target.json(
-        ctx,
-        &[
-            "get",
-            "services,endpointslices,ingressclasses",
-            "-o",
-            "json",
-        ],
-    )?;
+    let (item, (own, classes)) = both(
+        || target.json(ctx, &["get", "ingress", &name, "-o", "json"]),
+        || {
+            both(
+                || target.json(ctx, &["get", "services,endpointslices", "-o", "json"]),
+                || target.json(ctx, &["get", "ingressclasses", "-o", "json"]),
+            )
+        },
+    );
+    let item = item?;
+    // IngressClasses are cluster-scoped: a namespace's reader may not see them.
+    let classes = unless_forbidden(ctx, "its IngressClass", classes)?;
+    let listed = merged(own?, classes);
     let spec = &item["spec"];
     let class = class(&item);
     let mut rules = Vec::new();
@@ -208,7 +211,24 @@ command! {
 mod tests {
     use serde_json::json;
 
-    use crate::testing::run;
+    use crate::testing::{k8s_with, run};
+
+    #[test]
+    fn an_ingress_whose_class_rbac_hides_still_prints_with_a_note() {
+        let outcome = k8s_with(
+            &["k8s", "ingress", "get", "web", "--fields", "id,rules"],
+            "[[k8s.scope]]\nname = \"locked\"\ncontext = \"aks-locked\"\nnamespaces = \"web\"\n",
+        );
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        assert_eq!(outcome.json()["id"], "locked/web/web");
+        assert!(
+            outcome
+                .stderr
+                .contains("[its IngressClass not read: RBAC forbids it"),
+            "{}",
+            outcome.stderr
+        );
+    }
 
     #[test]
     fn an_ingress_shows_each_backend_ready_and_whether_its_tls_secrets_exist() {

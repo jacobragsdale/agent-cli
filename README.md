@@ -109,13 +109,13 @@ role, a read-only database login, an Airflow Viewer.
 | confluence | Confluence Data Center pages as Markdown, page trees, comments, attachments, versions | 15 |
 | kv | Key Vault secrets and versions (metadata; values only with `--reveal`) | 4 |
 | acr | Container Registry repositories, tags, manifests | 4 |
-| aks | AKS clusters, node pools, upgrades, credentials, kubectl through ARM | 8 |
+| aks | AKS clusters, node pools, upgrades, credentials, kubectl through ARM | 7 |
 | aisearch | Azure AI Search services, indexes, documents (keyword, vector, hybrid, semantic), indexers | 16 |
-| arm | Any Azure resource: Resource Graph lists and queries, ARM reads by id, activity log, changes, role assignments, managed identities, policy, metrics | 12 |
+| arm | Any Azure resource: Resource Graph lists and queries, ARM reads by id, activity log, changes, role assignments, managed identities, policy, metrics, fired alerts, diagnostic settings, Log Analytics KQL, and any Azure REST call (ARM, Graph, Key Vault, storage) under the scope's policy | 18 |
 | net | Azure vnets, subnets and their free IPs, NSG rules, NICs' effective rules and routes, route tables | 7 |
 | lake | Data Lake Storage Gen2: containers, folders, Parquet tables and partitions from footers, why a path is refused; queries go to Synapse through `sql` | 8 |
 | entra | Microsoft Entra ID through Graph: who an object id is, users, groups and nested members, app registrations and their expiring credentials, service principals and managed identities with their grants, sign-in and audit logs, directory roles, two principals' access compared (read-only) | 12 |
-| k8s | Kubernetes pods, logs, events, deployments, config maps, secrets | 14 |
+| k8s | Kubernetes pods, logs, events, workloads, services, storage, config maps, secrets, environment diffs, and any kubectl command under the scope's policy with Secrets masked | 46 |
 | sql | SQL Server, Oracle, Postgres and Synapse serverless queries and catalog | 6 |
 | redis | Redis keys, values decoded (JSON, gzip, .NET cache entries; pickles named, never loaded), expiry, qa against prod, instance health, slow log, clients (read-only) | 7 |
 | airflow | Apache Airflow 2.9+ and 3 DAGs, runs, task instances, logs, import errors | 21 |

@@ -5,12 +5,14 @@
 #[path = "common/world.rs"]
 mod world;
 
-use world::ok;
+use world::{agent_cli, ok};
 
 const KV: &str = "/subscriptions/00000000-0000-4000-8000-000000005b01/resourceGroups/rg-contoso-prod/providers/Microsoft.KeyVault/vaults/kv-contoso-prod";
 /// What `k8s pvc get prod/web/data-orders-db-0` prints as `pv.disk`.
 const DISK: &str = "/subscriptions/00000000-0000-4000-8000-000000005b01/resourceGroups/MC_rg-contoso-prod_aks-contoso-prod_westeurope/providers/Microsoft.Compute/disks/pvc-7c3e9a1b-4d2f-4e8a-9b6c-1f0e2d3c4b5a";
 const VNET: &str = "/subscriptions/00000000-0000-4000-8000-000000005b01/resourceGroups/rg-contoso-prod/providers/Microsoft.Network/virtualNetworks/vnet-contoso-prod";
+/// The hub `vnet-contoso-prod` peers with, in a subscription `[azure]` leaves out.
+const HUB: &str = "/subscriptions/00000000-0000-4000-8000-000000005b02/resourceGroups/rg-contoso-hub/providers/Microsoft.Network/virtualNetworks/vnet-contoso-hub";
 
 #[test]
 fn the_world_answers_what_a_trial_asks_of_arm() {
@@ -30,7 +32,7 @@ fn the_world_answers_what_a_trial_asks_of_arm() {
         "run",
         "resources | summarize count() by type",
     ]);
-    assert_eq!(counts.as_array().map(Vec::len), Some(18), "{counts}");
+    assert_eq!(counts.as_array().map(Vec::len), Some(19), "{counts}");
     assert!(
         counts
             .as_array()
@@ -49,7 +51,7 @@ fn every_resource_list_id_is_what_resource_get_takes() {
         .iter()
         .map(|row| row["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids.len(), 29, "{listed}");
+    assert_eq!(ids.len(), 30, "{listed}");
     let aks = ids
         .iter()
         .find(|id| id.ends_with("/aks-contoso-prod"))
@@ -186,5 +188,98 @@ fn the_orders_db_disk_answers_with_its_metrics_and_a_policy_and_a_denial_are_on_
     assert_eq!(
         ok(&["arm", "role", "list"]).as_array().map(Vec::len),
         Some(4)
+    );
+}
+
+/// Azure Monitor's side of the failed DAG and the crash-looping worker: the
+/// cluster's diagnostic settings name the workspace, its alert fired on the
+/// cluster, and the workspace kept the DAG pod's log and the worker's events.
+#[test]
+fn the_cluster_leads_to_its_workspace_alert_and_logs() {
+    let settings = ok(&["arm", "diagnostic", "list", "aks-contoso-prod"]);
+    let workspace = settings[0]["workspace"].as_str().unwrap().to_owned();
+    assert!(
+        workspace.ends_with("/workspaces/log-contoso-prod"),
+        "{settings}"
+    );
+    assert_eq!(
+        ok(&["arm", "diagnostic", "list", "kv-contoso-prod"])[0]["workspace"],
+        workspace.as_str()
+    );
+    let workspaces = ok(&["arm", "workspace", "list"]);
+    assert_eq!(workspaces[0]["id"], workspace.as_str(), "{workspaces}");
+    assert_eq!(
+        workspaces[0]["workspace_id"],
+        "00000000-0000-4000-8000-00000000d0a1"
+    );
+
+    let alerts = ok(&["arm", "alert", "list"]);
+    assert_eq!(alerts[0]["state"], "Fired", "{alerts}");
+    assert!(
+        alerts[0]["target"]
+            .as_str()
+            .unwrap()
+            .ends_with("/managedClusters/aks-contoso-prod")
+    );
+
+    let log = ok(&[
+        "arm",
+        "log",
+        "run",
+        "ContainerLogV2 | where PodName == 'etl-nightly-load-orders-q8x1k2vz' | project TimeGenerated, PodName, ContainerName, LogMessage | order by TimeGenerated asc",
+        "--workspace",
+        &workspace,
+    ]);
+    assert_eq!(log[2]["LogMessage"]["order_id"], 88123, "{log}");
+    assert!(
+        log[4]["LogMessage"]
+            .as_str()
+            .unwrap()
+            .ends_with("ValueError: order 88123 has no customer_id")
+    );
+    let events = ok(&[
+        "arm",
+        "log",
+        "run",
+        "KubeEvents | where Namespace == 'web' and Reason == 'BackOff' | project TimeGenerated, Name, Reason, Message, Count | order by TimeGenerated desc",
+    ]);
+    assert_eq!(events[0]["Name"], "worker-5c4d3e9f1-q8zt1", "{events}");
+    assert_eq!(events[0]["Count"], 23);
+}
+
+#[test]
+fn rest_run_reads_by_path_and_holds_back_credentials_and_a_hub_id_is_read_with_a_note() {
+    let cluster = ok(&[
+        "arm",
+        "rest",
+        "run",
+        "GET",
+        "/subscriptions/{sub}/resourceGroups/rg-contoso-prod/providers/Microsoft.ContainerService/managedClusters/aks-contoso-prod",
+    ]);
+    assert_eq!(
+        cluster["properties"]["disableLocalAccounts"], true,
+        "{cluster}"
+    );
+    let id = cluster["id"].as_str().unwrap();
+    let refused = agent_cli(&[
+        "arm",
+        "rest",
+        "run",
+        "POST",
+        &format!("{id}/listClusterUserCredential"),
+    ]);
+    assert_eq!(refused.code, 2, "{}", refused.stderr);
+    assert!(refused.stderr.contains("--reveal"), "{}", refused.stderr);
+
+    let hub = agent_cli(&["arm", "resource", "get", HUB]);
+    assert_eq!(hub.code, 0, "{}", hub.stderr);
+    assert_eq!(
+        hub.json()["properties"]["addressSpace"]["addressPrefixes"][0],
+        "10.100.0.0/16"
+    );
+    assert!(
+        hub.stderr.contains("outside [azure] subscriptions"),
+        "{}",
+        hub.stderr
     );
 }

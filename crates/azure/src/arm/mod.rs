@@ -13,18 +13,26 @@
 //! `role/mod.rs`'s `assignments`, which `identity get` shares) and
 //! `policyresources`; user-assigned identities, whose federated subjects are
 //! named as k8s serviceaccount ids `cluster/namespace/name` by the AKS
-//! cluster whose OIDC issuer they trust; and Azure Monitor metrics.
+//! cluster whose OIDC issuer they trust; Azure Monitor's metrics, fired
+//! alerts, diagnostic settings, and Log Analytics workspaces and their KQL
+//! (`workspace`, `log`); and `rest run`, any call on ARM or another Azure
+//! plane, for what no command here does (`rest/mod.rs`).
 
 pub(crate) mod activity;
+pub(crate) mod alert;
 pub(crate) mod change;
+pub(crate) mod diagnostic;
 pub(crate) mod group;
 pub(crate) mod identity;
+pub(crate) mod log;
 pub(crate) mod metric;
 pub(crate) mod policy;
 pub(crate) mod query;
 pub(crate) mod resource;
+pub(crate) mod rest;
 pub(crate) mod role;
 pub(crate) mod subscription;
+pub(crate) mod workspace;
 
 use agent_cli_core::{Ctx, Request, host_under, redact};
 use anyhow::{Result, bail};

@@ -22,9 +22,6 @@ text = "port forward pod"
 text = "kubectl port-forward to the api pod"
 
 [[outside]]
-text = "query azure log analytics"
-
-[[outside]]
 text = "send a slack message"
 
 [[outside]]

@@ -1,4 +1,4 @@
-# aks — AKS (8 commands)
+# aks — AKS (7 commands)
 
 | Command | Effect | Summary |
 |---|---|---|
@@ -7,7 +7,6 @@
 | [`aks cluster connect`](#aks-cluster-connect) | write | Fetch an AKS cluster's kubeconfig credentials and print its [[k8s.scope]] |
 | [`aks nodepool list`](#aks-nodepool-list) | read | List an AKS cluster's node pools: VM size, node count, autoscaler bounds, subnet |
 | [`aks nodepool get`](#aks-nodepool-get) | read | Show an AKS node pool: autoscaler, surge settings, newest node image available |
-| [`aks nodepool scale`](#aks-nodepool-scale) | destructive | Set the node count of an AKS node pool whose autoscaler is off |
 | [`aks upgrade list`](#aks-upgrade-list) | read | List the Kubernetes versions and node images an AKS cluster can upgrade to |
 | [`aks command run`](#aks-command-run) | destructive | Run kubectl or helm inside an AKS cluster through ARM, for a private API server |
 
@@ -28,7 +27,7 @@ agent-cli aks cluster get — Show an AKS cluster: network, private API server, 
  *<cluster> str         The cluster: its name as `aks cluster list` shows it, its ARM id, or its portal link
   --resource-group str  Its resource group, for a name two groups hold
   --subscription str    Its subscription id, for a name two subscriptions hold
-Returns: {name,resource_group,subscription,location,resource,kubernetes_version,tier,power_state,provisioning_state,network{plugin,mode,policy,dataplane,pod_cidr,service_cidr,dns_service_ip,outbound_type,outbound_ips[]},api_server{private,fqdn,authorized_ranges[]},oidc_issuer,workload_identity,identity,addons[],auto_upgrade,node_os_upgrade,maintenance[{name,schedule,start_time,utc_offset,duration_hours,time_in_week}],node_resource_group,k8s_scope}
+Returns: {name,resource_group,subscription,location,resource,kubernetes_version,tier,power_state,provisioning_state,network{plugin,mode,policy,dataplane,pod_cidr,service_cidr,dns_service_ip,outbound_type,outbound_ips[]},api_server{private,fqdn,authorized_ranges[]},oidc_issuer,workload_identity,identity,control_plane_principal,addons[],insights_workspace,app_gateway,auto_upgrade,node_os_upgrade,maintenance[{name,schedule,start_time,utc_offset,duration_hours,time_in_week}],node_resource_group,k8s_scope}
 Read. * required. Globals: --fields --raw --timeout --output
 e.g. agent-cli aks cluster get aks-contoso-prod --fields network,api_server,identity
 ```
@@ -68,19 +67,6 @@ agent-cli aks nodepool get — Show an AKS node pool: autoscaler, surge settings
 Returns: {id,mode,vm_size,count,autoscale{min,max},version,node_image,os_sku,zones[],subnet,max_pods,taints[],labels,state,power_state,max_surge,max_unavailable,drain_timeout_minutes,upgrades[],newest_node_image}
 Read. * required. Globals: --fields --raw --timeout --output
 e.g. agent-cli aks nodepool get aks-contoso-prod/user --fields count,autoscale,newest_node_image
-```
-
-### aks nodepool scale
-
-```text
-agent-cli aks nodepool scale — Set the node count of an AKS node pool whose autoscaler is off
- *<pool> str            The pool: CLUSTER/POOL as `aks nodepool list` prints it, its ARM id, or its portal link
- *--nodes int           How many nodes it should have
-  --resource-group str  Its resource group, for a name two groups hold
-  --subscription str    Its subscription id, for a name two subscriptions hold
-Returns: {id,previous,count,state}
-Destructive: needs --yes; --dry-run shows the change without making it. * required. Globals: --fields --raw --timeout --output
-e.g. agent-cli aks nodepool scale aks-contoso-prod/system --nodes 4 --yes
 ```
 
 ### aks upgrade list

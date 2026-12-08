@@ -2,7 +2,7 @@ use agent_cli_core::{Ctx, command};
 use anyhow::Result;
 use serde_json::Value;
 
-use crate::kubectl::{At, items, limited, name_has};
+use crate::kubectl::{At, both, items, limited, merged, name_has, unless_forbidden};
 
 use super::{NodeRow, row, top};
 
@@ -20,15 +20,23 @@ fn node_list(ctx: &Ctx, args: NodeListArgs) -> Result<Vec<NodeRow>> {
     let target = args.at.cluster_wide(ctx)?;
     // Every pod of the cluster, whatever namespaces the scope names: a
     // node's requests are all of its pods'.
-    // ponytail: one call for every node and pod; `--field-selector
-    // spec.nodeName` per node if clusters grow to thousands of pods.
-    let listed = target.json(
-        ctx,
-        &["get", "nodes,pods", "-o", "json", "--all-namespaces"],
-    )?;
+    // ponytail: one call for every pod; `--field-selector spec.nodeName`
+    // per node if clusters grow to thousands of pods. Reading every
+    // namespace's pods needs a ClusterRole: without it nodes print without
+    // their requests.
+    let ((nodes, pods), used) = both(
+        || {
+            both(
+                || target.json(ctx, &["get", "nodes", "-o", "json"]),
+                || target.json(ctx, &["get", "pods", "-o", "json", "--all-namespaces"]),
+            )
+        },
+        || top(ctx, &target, &["nodes"]).unwrap_or_default(),
+    );
+    let pods = unless_forbidden(ctx, "every namespace's pods (requests)", pods)?;
+    let listed = merged(nodes?, pods);
     let (nodes, pods): (Vec<&Value>, Vec<&Value>) =
         items(&listed).partition(|item| item["kind"] == "Node");
-    let used = top(ctx, &target, &["nodes"]).unwrap_or_default();
     let rows = nodes
         .into_iter()
         .filter(|node| name_has(node, args.name.as_deref()))

@@ -1,7 +1,5 @@
-//! `k8s access …`: what RBAC lets a subject do in a namespace, from
-//! `kubectl auth can-i --list`, which `serviceaccount get` shows too.
-
-pub(crate) mod list;
+//! What RBAC lets a subject do in a namespace, from `kubectl auth can-i
+//! --list`, which `serviceaccount get` shows.
 
 use agent_cli_core::Ctx;
 use anyhow::Result;

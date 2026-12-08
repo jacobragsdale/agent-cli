@@ -12,9 +12,9 @@ use crate::shape::hide_secret_values;
 
 #[derive(clap::Args)]
 pub struct ObjectDiffArgs {
-    /// The kind, as `k8s kind list` names it: secretproviderclass, certificate
+    /// The kind, as kubectl api-resources names it: secretproviderclass, certificate
     kind: String,
-    /// One side: its id from object list, namespace/name, or name
+    /// One side: its id (cluster/namespace/name), namespace/name, or name
     left: String,
     /// The other side, as left
     right: String,

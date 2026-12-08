@@ -25,6 +25,10 @@ pub(crate) const SEARCH: &str = "https://search.azure.com";
 pub(crate) const STORAGE: &str = "https://storage.azure.com/";
 /// Microsoft Graph: entra, and a principal's groups and names elsewhere.
 pub(crate) const GRAPH: &str = "https://graph.microsoft.com/";
+/// Log Analytics' query API (`arm log run`), as `az monitor log-analytics` asks.
+pub(crate) const LOG_ANALYTICS: &str = "https://api.loganalytics.io";
+/// Service Bus and Event Hubs' data plane.
+pub(crate) const SERVICE_BUS: &str = "https://servicebus.azure.net";
 
 /// `az`'s token for `resource` (`Setup::with_token` stands in for it in tests).
 pub(crate) fn az_token(ctx: &Ctx, resource: &str, fresh: bool) -> Result<Secret> {

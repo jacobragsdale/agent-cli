@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::kubectl::{At, Target, items, non_empty};
+use crate::kubectl::{At, Target, both, items, merged, non_empty, unless_forbidden};
 use crate::pv::{PvRow, access_modes, attached_to};
 use crate::shape::{Condition, EventRow, conditions, newest};
 use crate::storageclass::StorageClassRow;
@@ -49,19 +49,32 @@ pub struct PvcDetail {
 
 fn pvc_get(ctx: &Ctx, args: PvcGetArgs) -> Result<PvcDetail> {
     let (target, name) = args.at.named(ctx, &args.pvc)?;
-    let item = target.json(ctx, &["get", "persistentvolumeclaim", &name, "-o", "json"])?;
     // ponytail: every volume, class, attachment, pod and event of the
-    // namespace in one call; `-l` and field selectors per kind if that grows
-    // to thousands.
-    let listed = target.json(
-        ctx,
-        &[
-            "get",
-            "persistentvolumes,storageclasses,volumeattachments,pods,events",
-            "-o",
-            "json",
-        ],
-    )?;
+    // namespace; `-l` and field selectors per kind if that grows to
+    // thousands. The cluster-scoped kinds need a ClusterRole a namespace's
+    // reader may not hold: without them the claim still prints.
+    let (item, (own, cluster)) = both(
+        || target.json(ctx, &["get", "persistentvolumeclaim", &name, "-o", "json"]),
+        || {
+            both(
+                || target.json(ctx, &["get", "pods,events", "-o", "json"]),
+                || {
+                    target.json(
+                        ctx,
+                        &[
+                            "get",
+                            "persistentvolumes,storageclasses,volumeattachments",
+                            "-o",
+                            "json",
+                        ],
+                    )
+                },
+            )
+        },
+    );
+    let item = item?;
+    let cluster = unless_forbidden(ctx, "its volume, class and attachment", cluster)?;
+    let listed = merged(own?, cluster);
     let spec = &item["spec"];
     let named = |kind: &str, wanted: &Value| {
         items(&listed).find(|held| held["kind"] == kind && &held["metadata"]["name"] == wanted)
@@ -125,7 +138,10 @@ fn next(
     if item["status"]["phase"] == "Pending" {
         return Some(match pods.first() {
             Some(pod) if has_class => format!("agent-cli k8s pod get {}", target.id(pod)),
-            _ => format!("agent-cli k8s storageclass list --cluster {}", target.scope),
+            _ => format!(
+                "agent-cli k8s kubectl run --cluster {} -- get storageclasses",
+                target.scope
+            ),
         });
     }
     let attached = attached?;
@@ -219,7 +235,7 @@ mod tests {
         assert!(
             outcome
                 .stderr
-                .contains("[next: agent-cli k8s storageclass list --cluster qa]"),
+                .contains("[next: agent-cli k8s kubectl run --cluster qa -- get storageclasses]"),
             "{}",
             outcome.stderr
         );

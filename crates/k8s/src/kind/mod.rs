@@ -1,8 +1,6 @@
-//! `k8s kind`: what the API server serves, read from `kubectl api-resources`
-//! and cached, because `k8s object` must know whether a kind is namespaced
+//! What the API server serves, read from `kubectl api-resources` and
+//! cached, because `k8s object diff` must know whether a kind is namespaced
 //! before it can scope the call or shape an id.
-
-pub(crate) mod list;
 
 use std::time::Duration;
 
@@ -79,7 +77,7 @@ pub(crate) fn kind_named(ctx: &Ctx, target: &Target, word: &str) -> Result<KindR
     Err(
         Failure::not_found(format!("cluster {} serves no kind {word:?}", target.scope))
             .hint(format!(
-                "agent-cli k8s kind list --cluster {}",
+                "agent-cli k8s kubectl run --cluster {} -- api-resources",
                 target.scope
             ))
             .into(),

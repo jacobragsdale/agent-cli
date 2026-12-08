@@ -12,7 +12,8 @@
 //!
 //! - a token goes only to its own hosts (`management.azure.com`,
 //!   `*.vault.azure.net`, `*.azurecr.io`, `*.search.windows.net`, an
-//!   account in reach's `*.dfs.core.windows.net`, `graph.microsoft.com`),
+//!   account in reach's `*.dfs.core.windows.net`, `graph.microsoft.com`,
+//!   `api.loganalytics.io`; `arm rest run`'s planes in `arm/rest/mod.rs`),
 //!   checked on every URL, `nextLink`s and cached addresses included;
 //! - an allowlist that reaches nothing is an error, never an empty answer;
 //! - a name found in two vaults, registries or search services is exit 2,
@@ -109,7 +110,6 @@ pub const AKS: Domain = Domain {
         aks::cluster::connect::CLUSTER_CONNECT,
         aks::nodepool::list::NODEPOOL_LIST,
         aks::nodepool::get::NODEPOOL_GET,
-        aks::nodepool::scale::NODEPOOL_SCALE,
         aks::upgrade::list::UPGRADE_LIST,
         aks::command::run::COMMAND_RUN,
     ],
@@ -171,10 +171,15 @@ pub const ARM: Domain = Domain {
         arm::resource::list::RESOURCE_LIST,
         arm::resource::get::RESOURCE_GET,
         arm::resource::diff::RESOURCE_DIFF,
+        arm::rest::run::REST_RUN,
         arm::query::run::QUERY_RUN,
         arm::activity::list::ACTIVITY_LIST,
         arm::change::list::CHANGE_LIST,
         arm::metric::list::METRIC_LIST,
+        arm::alert::list::ALERT_LIST,
+        arm::workspace::list::WORKSPACE_LIST,
+        arm::log::run::LOG_RUN,
+        arm::diagnostic::list::DIAGNOSTIC_LIST,
         arm::role::list::ROLE_LIST,
         arm::identity::list::IDENTITY_LIST,
         arm::identity::get::IDENTITY_GET,

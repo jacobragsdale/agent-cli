@@ -341,6 +341,18 @@ if args[:1] == ["get"] and len(args) >= 3 and "/" not in args[1] and "json" in a
     print(json.dumps(find(row, args[2])))
     sys.exit(0)
 
+if args[:1] == ["logs"] and selector is not None:
+    # `logs -l SEL --prefix`: each matching pod's made-up log, its lines
+    # prefixed [pod/NAME/CONTAINER] as kubectl prefixes them.
+    tail = next((int(a.split("=", 1)[1]) for a in args if a.startswith("--tail=")), 10)
+    for o in here("Pod"):
+        name = o["metadata"]["name"]
+        tag = container or o["spec"]["containers"][0]["name"]
+        for i in range(max(1, 31 - tail), 31):
+            level = "ERROR" if i % 7 == 0 else "INFO"
+            print(f"[pod/{name}/{tag}] 2026-09-12T12:00:{i:02d}Z {level} {name} {tag} line {i}")
+    sys.exit(0)
+
 if args[:1] == ["logs"]:
     name = args[1]
     find(resource(context, "pod"), name)

@@ -84,6 +84,17 @@ fn pod_list(ctx: &Ctx, args: PodListArgs) -> Result<Vec<PodListRow>> {
     if !selector.is_empty() {
         argv.extend(["-l", selector.as_str()]);
     }
+    // The API server picks a node's pods: a node holds a few dozen of the
+    // namespace's thousands.
+    let on_node = args
+        .node
+        .as_ref()
+        .map(|node| format!("spec.nodeName={node}"));
+    if let Some(on_node) = &on_node
+        && args.kv.is_none()
+    {
+        argv.extend(["--field-selector", on_node.as_str()]);
+    }
     let listed = target.json(ctx, &argv)?;
     let (pods, classes): (Vec<&Value>, Vec<&Value>) =
         items(&listed).partition(|item| item["kind"].as_str() != Some("SecretProviderClass"));
@@ -122,7 +133,13 @@ fn pod_list(ctx: &Ctx, args: PodListArgs) -> Result<Vec<PodListRow>> {
         .filter_map(|item| row(&target, item))
         .collect();
     let rows = limited(ctx, rows, args.limit);
-    let used = if rows.is_empty() {
+    // Metrics are one more call, worth it only when --fields keeps them.
+    let wants_usage = ctx.globals().fields.as_deref().is_none_or(|fields| {
+        fields
+            .split(',')
+            .any(|field| field.trim().starts_with("cpu") || field.trim().starts_with("memory"))
+    });
+    let used = if rows.is_empty() || !wants_usage {
         Default::default()
     } else {
         top(ctx, &target, &["pods"]).unwrap_or_default()

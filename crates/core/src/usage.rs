@@ -59,7 +59,7 @@ pub(crate) fn append(
     took: Duration,
     meter: &Meter,
 ) {
-    let line = json!({
+    let mut line = json!({
         "at": utc_time(now()),
         "version": env!("CARGO_PKG_VERSION"),
         "command": command,
@@ -70,6 +70,9 @@ pub(crate) fn append(
         "bytes": meter.bytes.load(Ordering::Relaxed),
         "processes": meter.processes.load(Ordering::Relaxed),
     });
+    if let Some(detail) = crate::ctx::locked(&meter.detail).clone() {
+        line["detail"] = Value::String(detail);
+    }
     let _ = path.parent().map(std::fs::create_dir_all);
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
@@ -278,6 +281,19 @@ mod tests {
             log_path(Some(Path::new("/s")), false).unwrap(),
             Path::new("/s/usage.jsonl")
         );
+    }
+
+    #[test]
+    fn a_detail_the_command_gave_is_logged_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let meter = Meter::default();
+        *crate::ctx::locked(&meter.detail) = Some("kubectl get".to_owned());
+        append(&path, "k8s kubectl run", &[], 0, Duration::ZERO, &meter);
+        let line: Value =
+            serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+        assert_eq!(line["detail"], "kubectl get");
+        assert_eq!(line["command"], "k8s kubectl run");
     }
 
     #[test]

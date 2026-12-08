@@ -3,7 +3,6 @@
 
 pub(crate) mod get;
 pub(crate) mod list;
-pub(crate) mod scale;
 
 use agent_cli_core::{Ctx, Failure};
 use anyhow::Result;
@@ -16,7 +15,7 @@ use crate::client::text;
 /// One agent pool.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Pool {
-    /// `cluster/pool`, what `aks nodepool get` and `scale` take.
+    /// `cluster/pool`, what `aks nodepool get` takes.
     id: String,
     /// System or User.
     mode: Option<String>,

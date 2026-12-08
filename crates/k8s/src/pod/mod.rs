@@ -3,11 +3,9 @@
 //! for a pod-template hash is its Deployment) and the container states are
 //! ported from az-tui's `kube.rs`.
 
-pub(crate) mod delete;
 pub(crate) mod get;
 pub(crate) mod list;
 pub(crate) mod logs;
-pub(crate) mod run;
 
 use std::collections::BTreeMap;
 
@@ -68,71 +66,130 @@ pub struct ContainerRow {
     restarts: u64,
     /// Running, or why it waits or stopped: CrashLoopBackOff, Completed, ExitCode:137.
     state: String,
+    /// What the kubelet said with that: the secret a CreateContainerConfigError
+    /// misses, the image an ImagePullBackOff cannot pull, a crash's last words.
+    message: Option<String>,
     /// Why it last stopped: "Error (exit 1)", "OOMKilled (exit 137)".
     last_termination: Option<String>,
+    /// What it mounts: `VOLUME at PATH`, ` (ro)` when read-only.
+    mounts: Vec<String>,
 }
 
 /// The containers, native sidecars first: an init container that restarts
 /// always runs beside them, and kubectl counts it as one.
 pub(crate) fn containers(item: &Value) -> Vec<ContainerRow> {
-    let statuses: Vec<Value> = ["initContainerStatuses", "containerStatuses"]
-        .iter()
-        .flat_map(|key| item["status"][key].as_array().cloned().unwrap_or_default())
-        .collect();
     let sidecars = item["spec"]["initContainers"]
         .as_array()
         .into_iter()
         .flatten()
         .filter(|spec| is_sidecar(spec));
+    let statuses = statuses(item, &["initContainerStatuses", "containerStatuses"]);
     sidecars
         .chain(item["spec"]["containers"].as_array().into_iter().flatten())
-        .filter_map(|spec| {
-            let name = spec["name"].as_str()?;
-            let status = statuses
-                .iter()
-                .find(|status| status["name"].as_str() == Some(name));
-            let state = status.map(|status| &status["state"]);
-            let word = state.map_or_else(
-                || "Waiting".to_owned(),
-                |state| {
-                    if !state["running"].is_null() {
-                        "Running".to_owned()
-                    } else if let Some(reason) = non_empty(&state["waiting"]["reason"]) {
-                        reason.to_owned()
-                    } else if !state["terminated"].is_null() {
-                        termination_word(&state["terminated"])
-                    } else {
-                        "Waiting".to_owned()
-                    }
-                },
-            );
-            let last = status
-                .map(|status| &status["lastState"]["terminated"])
-                .filter(|terminated| !terminated.is_null())
-                .map(|terminated| {
-                    format!(
-                        "{} (exit {})",
-                        non_empty(&terminated["reason"]).unwrap_or("Terminated"),
-                        terminated["exitCode"].as_i64().unwrap_or_default()
-                    )
-                });
-            Some(ContainerRow {
-                name: name.to_owned(),
-                image: status
-                    .and_then(|status| non_empty(&status["image"]))
-                    .or_else(|| non_empty(&spec["image"]))
-                    .unwrap_or_default()
-                    .to_owned(),
-                digest: status.and_then(|status| digest(&status["imageID"])),
-                ready: status.is_some_and(|status| status["ready"].as_bool() == Some(true)),
-                restarts: status
-                    .and_then(|status| status["restartCount"].as_u64())
-                    .unwrap_or_default(),
-                state: word,
-                last_termination: last,
-            })
-        })
+        .filter_map(|spec| container_row(spec, &statuses))
         .collect()
+}
+
+/// The init containers that run to completion before the rest start, in
+/// order: the one still going, or failed, is why a pod sits in `Init:`.
+pub(crate) fn init_containers(item: &Value) -> Vec<ContainerRow> {
+    let statuses = statuses(item, &["initContainerStatuses"]);
+    item["spec"]["initContainers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|spec| !is_sidecar(spec))
+        .filter_map(|spec| container_row(spec, &statuses))
+        .collect()
+}
+
+/// The containers `kubectl debug` added.
+pub(crate) fn ephemeral_containers(item: &Value) -> Vec<ContainerRow> {
+    let statuses = statuses(item, &["ephemeralContainerStatuses"]);
+    item["spec"]["ephemeralContainers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|spec| container_row(spec, &statuses))
+        .collect()
+}
+
+fn statuses<'a>(item: &'a Value, keys: &[&str]) -> Vec<&'a Value> {
+    keys.iter()
+        .flat_map(|key| item["status"][key].as_array().into_iter().flatten())
+        .collect()
+}
+
+fn container_row(spec: &Value, statuses: &[&Value]) -> Option<ContainerRow> {
+    let name = spec["name"].as_str()?;
+    let status = statuses
+        .iter()
+        .copied()
+        .find(|status| status["name"].as_str() == Some(name));
+    let state = status.map(|status| &status["state"]);
+    let word = state.map_or_else(
+        || "Waiting".to_owned(),
+        |state| {
+            if !state["running"].is_null() {
+                "Running".to_owned()
+            } else if let Some(reason) = non_empty(&state["waiting"]["reason"]) {
+                reason.to_owned()
+            } else if !state["terminated"].is_null() {
+                termination_word(&state["terminated"])
+            } else {
+                "Waiting".to_owned()
+            }
+        },
+    );
+    let last = status
+        .map(|status| &status["lastState"]["terminated"])
+        .filter(|terminated| !terminated.is_null());
+    let message = state
+        .and_then(|state| {
+            non_empty(&state["waiting"]["message"])
+                .or_else(|| non_empty(&state["terminated"]["message"]))
+        })
+        .or_else(|| last.and_then(|terminated| non_empty(&terminated["message"])))
+        .map(|message| message.trim().to_owned());
+    Some(ContainerRow {
+        name: name.to_owned(),
+        image: status
+            .and_then(|status| non_empty(&status["image"]))
+            .or_else(|| non_empty(&spec["image"]))
+            .unwrap_or_default()
+            .to_owned(),
+        digest: status.and_then(|status| digest(&status["imageID"])),
+        ready: status.is_some_and(|status| status["ready"].as_bool() == Some(true)),
+        restarts: status
+            .and_then(|status| status["restartCount"].as_u64())
+            .unwrap_or_default(),
+        state: word,
+        message,
+        last_termination: last.map(|terminated| {
+            format!(
+                "{} (exit {})",
+                non_empty(&terminated["reason"]).unwrap_or("Terminated"),
+                terminated["exitCode"].as_i64().unwrap_or_default()
+            )
+        }),
+        mounts: spec["volumeMounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|mount| {
+                let read_only = if mount["readOnly"] == true {
+                    " (ro)"
+                } else {
+                    ""
+                };
+                Some(format!(
+                    "{} at {}{read_only}",
+                    non_empty(&mount["name"])?,
+                    non_empty(&mount["mountPath"])?
+                ))
+            })
+            .collect(),
+    })
 }
 
 /// The command that says why a container restarted: its previous run's log,

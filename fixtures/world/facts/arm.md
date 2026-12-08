@@ -19,7 +19,8 @@ when you add a fact.
   group the load balancer `kubernetes` and its two public IPs, plus
   `kv-contoso-billing` (trace 1, facts/net.md), four user-assigned
   identities, the orders-db disk (below) and the Data Lake accounts
-  `contosolake` and `contosolakedev` (facts/lake.md): twenty-nine rows.
+  `contosolake` and `contosolakedev` (facts/lake.md), and the Log Analytics
+  workspace `log-contoso-prod`: thirty rows.
 - `arm resource get aks-contoso-prod` reads the cluster at `2026-07-01`, the
   newest stable version Microsoft.ContainerService lists (a newer
   `2026-07-02-preview` is passed over): Kubernetes 1.30.4, Azure CNI overlay,
@@ -28,9 +29,9 @@ when you add a fact.
 - That subnet, `arm resource get …/virtualNetworks/vnet-contoso-prod/subnets/aks`,
   is `10.1.0.0/22`, read at `2024-05-01`, as `net subnet get` reads it.
 - `arm query run 'resources | summarize count() by type'` answers one row per
-  type (eighteen): two vaults, two search services, two storage accounts,
+  type (nineteen): two vaults, two search services, two storage accounts,
   two private endpoints, two NICs, two zone links, three public IPs, four
-  identities.
+  identities, one workspace.
 - Identities (`arm identity list`): the kubelet's `aks-contoso-prod-agentpool`
   (client `…c002`, principal `…c003`) and the Key Vault CSI add-on's
   `azurekeyvaultsecretsprovider-aks-contoso-prod` (`…c004`, `…c005`) in the
@@ -78,3 +79,28 @@ when you add a fact.
   has no IOPS-consumed percentage (VERIFY(work)); the user pool's scale set
   `aks-user-27182818-vmss` answers "Data Disk IOPS Consumed Percentage", about
   77% to 11:15, then 0.
+- Azure Monitor: `arm workspace list` has one workspace, `log-contoso-prod`
+  in rg-contoso-prod (workspace id `00000000-0000-4000-8000-00000000d0a1`,
+  PerGB2018, 30 days), where the cluster's Container Insights writes
+  (facts/aks.md). `arm diagnostic list aks-contoso-prod` (setting
+  `aks-to-log-contoso-prod`: kube-audit-admin, kube-controller-manager,
+  cluster-autoscaler) and `kv-contoso-prod` (`kv-to-log-contoso-prod`: the
+  audit group) both send there, resource-specific tables.
+- `arm alert list` (the last day): `pods-crash-looping-web`, a Sev1 log
+  alert on aks-contoso-prod, Fired at 2026-09-28T21:45:12Z and still New,
+  four minutes after Datadog's worker monitor (facts/dd.md).
+- `arm log run` (the last day, the only workspace or `--workspace` as
+  either prints it) answers two recorded queries: `ContainerLogV2 | where
+  PodName == 'etl-nightly-load-orders-q8x1k2vz' | project TimeGenerated,
+  PodName, ContainerName, LogMessage | order by TimeGenerated asc` (the
+  failed DAG pod's five lines, its JSON lines as objects, ending in
+  `ValueError: order 88123 has no customer_id`, facts/airflow.md), and
+  `KubeEvents | where Namespace == 'web' and Reason == 'BackOff' | project
+  TimeGenerated, Name, Reason, Message, Count | order by TimeGenerated desc`
+  (the worker pod's BackOff, 23 times by 11:52:30, first at 09:02:10).
+- `arm rest run GET /subscriptions/{sub}/…/managedClusters/aks-contoso-prod`
+  reads the cluster as `arm resource get` does; a POST of
+  `listClusterUserCredential` on it is exit 2 without `--reveal`.
+- The hub `vnet-contoso-hub` (subscription `…5b02`, outside `[azure]
+  subscriptions`; facts/net.md) is read by `arm resource get` on its full id
+  with a note: `10.100.0.0/16`, peered back to vnet-contoso-prod (`to-prod`).

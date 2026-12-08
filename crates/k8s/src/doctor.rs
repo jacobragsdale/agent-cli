@@ -72,6 +72,7 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
                 context: scope.context().to_owned(),
                 namespace,
                 cluster_scoped: false,
+                deadline: ctx.deadline(),
             };
             if ctx.remaining().is_err() {
                 out.push(Check::failed(check, "not checked: --timeout ran out", "agent-cli doctor k8s --timeout 120"));

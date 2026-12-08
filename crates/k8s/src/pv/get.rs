@@ -76,7 +76,9 @@ mod tests {
         let outcome = k8s(&["k8s", "pv", "get", "gone", "--cluster", "qa"]);
         assert_eq!(outcome.code, 4, "{outcome:?}");
         assert!(
-            outcome.stderr.contains("hint: agent-cli k8s pv list"),
+            outcome
+                .stderr
+                .contains("hint: agent-cli k8s kubectl run -- get persistentvolumes"),
             "{}",
             outcome.stderr
         );

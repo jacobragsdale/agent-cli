@@ -44,21 +44,23 @@ pub(crate) const OUTSIDE: &[&str] = &[
     "docker compose",
     "git rebase",
     "helm release",
-    "log analytics",
     "port forward",
     "send email",
     "service bus",
     "ssh into",
 ];
 
-/// Where an agent goes when no command fits: the commands that read any
-/// object of their kind.
+/// Where an agent goes when no command fits: the guarded commands that run
+/// anything of their kind, under the scope's policy.
 pub(crate) const ESCAPES: &[(&str, &str)] = &[
     (
         "k8s",
-        "agent-cli k8s object get KIND NAME (any Kubernetes object)",
+        "agent-cli k8s kubectl run -- ARGS (any kubectl command)",
     ),
-    ("arm", "agent-cli arm resource get ID (any Azure resource)"),
+    (
+        "arm",
+        "agent-cli arm rest run METHOD ID (any Azure REST call)",
+    ),
     ("http", "agent-cli http request get URL (any URL)"),
 ];
 

@@ -98,6 +98,7 @@ fn vault_get(ctx: &Ctx, args: VaultGetArgs) -> Result<VaultRow> {
                 subscription: None,
                 list: "kv vault list",
                 get: "kv vault get",
+                foreign: false,
             },
         )?,
     };

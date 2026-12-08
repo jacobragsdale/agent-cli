@@ -1,7 +1,4 @@
-//! `k8s storageclass`: how a claim's volume is made. `pvc get` prints a
-//! claim's class with the same row.
-
-pub(crate) mod list;
+//! A StorageClass, how a claim's volume is made, as `pvc get` prints it.
 
 use std::collections::BTreeMap;
 

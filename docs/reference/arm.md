@@ -1,14 +1,19 @@
-# arm — Azure Resource Manager (13 commands)
+# arm — Azure Resource Manager (18 commands)
 
 | Command | Effect | Summary |
 |---|---|---|
 | [`arm resource list`](#arm-resource-list) | read | List Azure resources of any type by name, type, group, tag or region |
 | [`arm resource get`](#arm-resource-get) | read | Show any Azure resource as ARM returns it, by id, portal link or name |
 | [`arm resource diff`](#arm-resource-diff) | read | Compare two Azure resources of any type: NSG rules, network rules, node pools |
+| [`arm rest run`](#arm-rest-run) | read or write | Send az rest calls to ARM, Graph, Key Vault or storage, held to their hosts |
 | [`arm query run`](#arm-query-run) | read | Run a Resource Graph (KQL) query across the subscriptions in scope |
 | [`arm activity list`](#arm-activity-list) | read | List the Azure activity log: who changed or deleted what, and why it failed |
 | [`arm change list`](#arm-change-list) | read | List what changed on Azure resources: who, when, each property before and after |
 | [`arm metric list`](#arm-metric-list) | read | Get Azure Monitor metric points for any Azure resource, or list its metrics |
+| [`arm alert list`](#arm-alert-list) | read | List what Azure Monitor fired: the rule, severity, target resource and when |
+| [`arm workspace list`](#arm-workspace-list) | read | List Log Analytics workspaces, with the workspace id arm log run queries |
+| [`arm log run`](#arm-log-run) | read | Run a KQL query on a Log Analytics workspace: container logs, events |
+| [`arm diagnostic list`](#arm-diagnostic-list) | read | List a resource's diagnostic settings: which workspace its logs go to |
 | [`arm role list`](#arm-role-list) | read | List Azure role assignments (RBAC) for a principal or applying at a scope |
 | [`arm identity list`](#arm-identity-list) | read | List user-assigned managed identities with their client and principal ids |
 | [`arm identity get`](#arm-identity-get) | read | Show a managed identity: client id, federated credentials (k8s subject), roles |
@@ -60,6 +65,25 @@ agent-cli arm resource diff — Compare two Azure resources of any type: NSG rul
 Returns: {left,right,same,as[],changes[{path,left,right,redacted,same,lines[],breaking}]}
 Read. * required. Globals: --fields --raw --timeout --output
 e.g. agent-cli arm resource diff nsg-contoso-staging nsg-contoso-prod --type Microsoft.Network/networkSecurityGroups
+```
+
+### arm rest run
+
+```text
+agent-cli arm rest run — Send az rest calls to ARM, Graph, Key Vault or storage, held to their hosts
+ *<method> str                  GET, HEAD, POST, PUT, PATCH or DELETE
+ *<target> str                  An ARM id, a resource's name or portal link, a path (/subscriptions/{sub}/… fills in the subscription), or an https:// URL on the plane
+  --plane arm|graph|loganalytics|kv|storage|servicebus  Whose API: arm (ids, names, paths), graph, loganalytics, kv, storage, servicebus; a URL's host says it
+  --api-version str             The api-version (default the newest stable one the provider lists; 7.4 on kv)
+  --body str                    The JSON body, or - to read it from stdin
+  --body-file path              The JSON body from a file
+  --paginate                    Follow nextLink until --limit items are in hand
+  --reads                       The POST only reads (getEffectiveRouteTable, a query): no --dry-run stop
+  --subscription str            The subscription {sub} stands for (default the only one in scope)
+  --limit int                   Items kept of a list's value array (default 50)
+Returns: any
+Read or write, decided by the input: a write honours --dry-run and may need --yes. * required. Globals: --fields --raw --timeout --output
+e.g. agent-cli arm rest run GET /subscriptions/{sub}/providers/Microsoft.Web/sites --paginate
 ```
 
 ### arm query run
@@ -116,12 +140,71 @@ agent-cli arm metric list — Get Azure Monitor metric points for any Azure reso
   --until time                  Until when (default now)
   --interval duration           One point per this much: 1m, 5m, 15m, 1h, 1d (default Azure's for the window)
   --aggregation average|minimum|maximum|total|count  How a point combines the samples in it (default the metric's own)
-  --limit int                   The newest points per metric, or the definitions, to return (default 50)
+  --filter str                  Split or narrow by dimension, as Azure's $filter: "LUN eq '*'", "Lun eq '0' and Tier eq 'P6'"
+  --metric-namespace str        A custom metric namespace (the resource's own when left out); not --namespace, which names a k8s namespace
+  --limit int                   The newest points per series, or the definitions, to return (default 50)
 A time is 15m, 2h, 7d, 1w (ago), now-15m, 2026-09-29, or RFC 3339.
 A duration is 500ms, 30s, 15m, 2h, 7d, 1w.
-Returns: [{metric,unit,aggregations[],points[{at,value}]}]
+Returns: [{metric,unit,aggregations[],dimensions,points[{at,value}]}]
 Read. * required. Globals: --fields --raw --timeout --output
 e.g. agent-cli arm metric list pvc-7c3e9a1b-4d2f-4e8a-9b6c-1f0e2d3c4b5a --metric 'Composite Disk Write Operations/sec' --since 3h --interval 5m --fields metric,points
+```
+
+### arm alert list
+
+```text
+agent-cli arm alert list — List what Azure Monitor fired: the rule, severity, target resource and when
+  --resource str  Only alerts on this resource: an ARM id, portal link or name
+  --group str     Only alerts on resources in this resource group
+  --severity str  Only alerts of this severity: sev0 (critical) to sev4
+  --state str     Only alerts whose condition is fired (still alerting) or resolved
+  --since time    From when (default 1d before --until; Azure keeps alerts 30 days)
+  --until time    Until when (default now)
+  --limit int     (default 50)
+A time is 15m, 2h, 7d, 1w (ago), now-15m, 2026-09-29, or RFC 3339.
+Returns: [{id,name,severity,state,user_state,service,signal,target,rule,started,modified,resolved,description}]
+Read. Globals: --fields --raw --timeout --output
+e.g. agent-cli arm alert list --state fired --since 1d --fields name,severity,target,started
+```
+
+### arm workspace list
+
+```text
+agent-cli arm workspace list — List Log Analytics workspaces, with the workspace id arm log run queries
+  --group str         Its resource group: where a name is looked for, or the one a list keeps to
+  --subscription str  Its subscription, GUID or name (within [azure] subscriptions)
+  --limit int         Most rows to return (default 50)
+Returns: [{id,name,group,subscription,location,workspace_id,retention_days,sku}]
+Read. Globals: --fields --raw --timeout --output
+e.g. agent-cli arm workspace list --fields id,name,workspace_id
+```
+
+### arm log run
+
+```text
+agent-cli arm log run — Run a KQL query on a Log Analytics workspace: container logs, events
+  <kql> str        The KQL, or - to read it from stdin: "ContainerLogV2 | where PodName startswith 'worker'"
+  --kql-file path  The KQL from a file
+  --workspace str  The workspace: its ARM id (arm workspace list, aks cluster get), name or workspace id (default the only one)
+  --since time     From when (default 1d before --until)
+  --until time     Until when (default now)
+  --limit int      Most rows to return (default 50)
+A time is 15m, 2h, 7d, 1w (ago), now-15m, 2026-09-29, or RFC 3339.
+Returns: [any]
+Read. Globals: --fields --raw --timeout --output
+e.g. agent-cli arm log run "KubeEvents | where Reason == 'BackOff'" --since 6h --fields Name,Message
+```
+
+### arm diagnostic list
+
+```text
+agent-cli arm diagnostic list — List a resource's diagnostic settings: which workspace its logs go to
+ *<resource> str  The resource: its ARM id (aks cluster get's resource, a vault, a gateway), portal link or name
+  --group str     Its resource group, for a name two groups hold
+  --limit int     (default 50)
+Returns: [{id,name,workspace,destination_type,storage_account,event_hub,event_hub_name,logs[],metrics[]}]
+Read. * required. Globals: --fields --raw --timeout --output
+e.g. agent-cli arm diagnostic list aks-contoso-prod --fields name,workspace,logs
 ```
 
 ### arm role list

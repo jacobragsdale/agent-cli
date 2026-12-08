@@ -40,13 +40,13 @@ domain's synonyms count only for its own commands.
 
 A ranker always ranks something, so search also says when nothing fits.
 Live smoke tests found it confidently sending "helm release list" to `ado
-approval list` and "kubectl top pods" to a destructive `k8s pod run`: a
+approval list` and "kubectl top pods" to a destructive exec command: a
 filler word scored every command, a three-letter prefix made "log" match
 "login", and "servicebus" matched "service". Now a query naming a task in
 core's `OUTSIDE` list (a product no domain covers), or whose best hit
 matched under half the words that name a thing while one of them is unknown
 to every command, is answered "No curated command matches", with the
-escape hatches (`k8s object get`, `arm resource get`, `http request get`)
+escape hatches (`k8s kubectl run`, `arm rest run`, `http request get`)
 and only then the closest guesses, reads first. `crates/cli/search.toml`'s
 `[[outside]]` queries must all get that answer, and at most 3% of the
 labeled ones may.
@@ -276,6 +276,8 @@ Some words mean different things in different domains:
 | role | an Azure RBAC role assignment (arm's); an Entra directory role (entra's) | the domain word decides; entra takes "global admin", "directory role"; labeled queries for each reading |
 | diff | the verb every domain's comparisons share; ado's resource for a pull request's or two refs' code (`ado diff get`) | "compare", "difference", "differ" and "drift" are synonyms of the verb; the domain word decides |
 | request | a traced request (dd's spans); an HTTP call (`http request`) | `SHARED_WORDS`, with labeled queries for each reading |
+| alert | a Datadog monitor (dd's synonym); a fired Azure Monitor alert (`arm alert list`) | `SHARED_WORDS`, with labeled queries for each reading; "azure", "fired" and "sev1" lean to arm |
+| rest | an HTTP call to any URL (http's synonym for `request`); a call to one of Azure's own APIs (`arm rest run`) | `SHARED_WORDS`, with labeled queries for each reading; "az rest" and "listKeys" lean to arm |
 | certificate, schema | a certificate Key Vault stores, one a server presents; a database schema, an OpenAPI schema | the domain word decides ("in key vault", "the server presents"; "openapi", "swagger") |
 
 A question that spans domains ("which build made prod's image") has no single

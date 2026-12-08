@@ -59,6 +59,14 @@ agent-cli airflow task get etl_nightly/latest/load_orders --instance prod --fiel
 agent-cli k8s pod logs prod/web/etl-nightly-load-orders-q8x1k2vz --tail 20
 ```
 
+What Azure Monitor kept of it, from the cluster to its workspace:
+
+```sh
+agent-cli arm diagnostic list aks-contoso-prod --fields name,workspace    # log-contoso-prod
+agent-cli arm alert list --fields name,severity,state,started             # pods-crash-looping-web, Sev1, Fired
+agent-cli arm log run "ContainerLogV2 | where PodName == 'etl-nightly-load-orders-q8x1k2vz' | project TimeGenerated, PodName, ContainerName, LogMessage | order by TimeGenerated asc"
+```
+
 Why order 88123 is missing from the orders search, and what the runbook says:
 
 ```sh
@@ -73,7 +81,7 @@ symptom to its cause:
 
 ```sh
 # 1. Private DNS: billing-sync cannot resolve its vault
-agent-cli k8s pod run prod/web/billing-sync-5f8b6c9d7-b2s9x --yes -- nslookup kv-contoso-billing.vault.azure.net
+agent-cli k8s kubectl run --cluster prod -- exec billing-sync-5f8b6c9d7-b2s9x -c billing-sync -- nslookup kv-contoso-billing.vault.azure.net
 agent-cli net endpoint list --fields id,target        # pe-kv-contoso-billing: no zone group, no record
 # 2. Multi-Attach: orders-db-0 stuck creating, its disk on the NotReady node
 agent-cli k8s pvc get prod/web/data-orders-db-0       # notes node get, then aks nodepool get
@@ -130,7 +138,7 @@ agent-cli keeper package get pypi-proxy/contoso-etl-utils   # exit 4: pypi.org h
 config.toml       the config agent-cli reads
 http/ado.json     Azure DevOps answers
 http/confluence.json Confluence Data Center answers (wiki.contoso.example)
-http/azure.json   Resource Graph, Key Vault and ACR answers
+http/azure.json   Resource Graph, ARM, Key Vault, ACR and Log Analytics answers
 http/aisearch.json AI Search's data plane and its admin key (ARM)
 http/lake.json    Data Lake answers and Graph's groups, written with files/ by scripts/seed/lake.py
 http/entra.json   Microsoft Graph: users, groups, apps, service principals, logs, roles
@@ -174,7 +182,7 @@ and `metadata.name` are what the fake filters on; a `CustomResourceDefinition`
 among them names its kind for `get` and `api-resources`). Logs are keyed
 `<context>/<namespace>/<pod>/<container>`, with `/previous` for `--previous`.
 `"exec": {"<context>": {"<namespace>/<pod>/<container>": {"<argv>": {"stdout",
-"stderr", "exit"}}}}` answers `k8s pod run`, the argv joined by spaces; an
+"stderr", "exit"}}}}` answers `kubectl exec` (`k8s kubectl run -- exec`), the argv joined by spaces; an
 argv not recorded is an error. A change (`cordon`, `rollout undo`, `scale`…)
 answers what kubectl prints and changes nothing.
 

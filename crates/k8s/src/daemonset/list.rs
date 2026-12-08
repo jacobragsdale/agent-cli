@@ -68,8 +68,8 @@ mod tests {
             "other",
         ]);
         assert_eq!(
-            outcome.code, 2,
-            "other namespaces keep to the scope: {outcome:?}"
+            outcome.code, 0,
+            "a namespace the scope does not list is read too: {outcome:?}"
         );
     }
 }

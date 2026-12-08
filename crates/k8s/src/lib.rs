@@ -2,7 +2,7 @@
 //! kubectl replacement. Ported from az-tui's `kube.rs` (the types, the
 //! `Kubectl` source, owner resolution and `kubectl_error`; not the watcher).
 //!
-//! Every call is `kubectl --context C --request-timeout=10s …`, run through
+//! Every call is `kubectl --context C --request-timeout=Ns …`, run through
 //! `ctx.read` or `ctx.write` and so bounded by the command's deadline, with
 //! the whole process group killed at it: a kubelogin waiting on a device-code
 //! prompt cannot hang the command. Where a call goes comes from
@@ -18,20 +18,16 @@ mod deployment;
 mod diff;
 mod doctor;
 mod event;
-mod hpa;
 mod ingress;
 mod job;
 mod kind;
 mod kubectl;
-mod namespace;
 mod networkpolicy;
 mod node;
 mod object;
-mod pdb;
 mod pod;
 mod pv;
 mod pvc;
-mod quota;
 mod scope;
 mod secret;
 mod service;
@@ -51,8 +47,6 @@ pub const K8S: Domain = Domain {
         pod::list::POD_LIST,
         pod::get::POD_GET,
         pod::logs::POD_LOGS,
-        pod::run::POD_RUN,
-        pod::delete::POD_DELETE,
         event::list::EVENT_LIST,
         service::list::SERVICE_LIST,
         service::get::SERVICE_GET,
@@ -65,43 +59,27 @@ pub const K8S: Domain = Domain {
         networkpolicy::diff::NETWORKPOLICY_DIFF,
         pvc::list::PVC_LIST,
         pvc::get::PVC_GET,
-        pv::list::PV_LIST,
         pv::get::PV_GET,
-        storageclass::list::STORAGECLASS_LIST,
         deployment::list::DEPLOYMENT_LIST,
         deployment::get::DEPLOYMENT_GET,
         deployment::diff::DEPLOYMENT_DIFF,
-        deployment::restart::DEPLOYMENT_RESTART,
-        deployment::scale::DEPLOYMENT_SCALE,
-        deployment::update::DEPLOYMENT_UPDATE,
         deployment::wait::DEPLOYMENT_WAIT,
         statefulset::list::STATEFULSET_LIST,
         statefulset::get::STATEFULSET_GET,
         statefulset::diff::STATEFULSET_DIFF,
-        statefulset::restart::STATEFULSET_RESTART,
-        statefulset::scale::STATEFULSET_SCALE,
         daemonset::list::DAEMONSET_LIST,
         daemonset::get::DAEMONSET_GET,
         daemonset::diff::DAEMONSET_DIFF,
-        daemonset::restart::DAEMONSET_RESTART,
         job::list::JOB_LIST,
         job::get::JOB_GET,
         job::diff::JOB_DIFF,
-        job::delete::JOB_DELETE,
         cronjob::list::CRONJOB_LIST,
         cronjob::get::CRONJOB_GET,
         cronjob::diff::CRONJOB_DIFF,
-        cronjob::run::CRONJOB_RUN,
-        hpa::list::HPA_LIST,
-        pdb::list::PDB_LIST,
         node::list::NODE_LIST,
         node::get::NODE_GET,
-        node::update::NODE_UPDATE,
-        namespace::list::NAMESPACE_LIST,
-        quota::list::QUOTA_LIST,
         serviceaccount::list::SERVICEACCOUNT_LIST,
         serviceaccount::get::SERVICEACCOUNT_GET,
-        access::list::ACCESS_LIST,
         configmap::list::CONFIGMAP_LIST,
         configmap::get::CONFIGMAP_GET,
         configmap::diff::CONFIGMAP_DIFF,
@@ -110,10 +88,8 @@ pub const K8S: Domain = Domain {
         secret::diff::SECRET_DIFF,
         context::list::CONTEXT_LIST,
         context::get::CONTEXT_GET,
-        kind::list::KIND_LIST,
-        object::list::OBJECT_LIST,
-        object::get::OBJECT_GET,
         object::diff::OBJECT_DIFF,
+        kubectl::run::KUBECTL_RUN,
     ],
     synonyms: &[
         ("container", &["pod"]),
@@ -131,9 +107,55 @@ pub const K8S: Domain = Domain {
         ("oomkilled", &["pod", "status"]),
         ("rollout", &["deployment"]),
         ("deployed", &["deployment", "images"]),
-        ("redeploy", &["deployment", "restart"]),
-        ("bounce", &["restart"]),
-        ("replicas", &["scale"]),
+        // What only kubectl does: the curated commands read and join, and
+        // every change and every other kind goes through `kubectl run`.
+        ("redeploy", &["kubectl", "restart"]),
+        ("bounce", &["kubectl", "restart"]),
+        ("restart", &["kubectl"]),
+        ("scale", &["kubectl"]),
+        ("replicas", &["kubectl", "scale"]),
+        ("roll back", &["kubectl", "rollout"]),
+        ("rollback", &["kubectl"]),
+        ("undo", &["kubectl"]),
+        ("revert", &["kubectl"]),
+        ("cordon", &["kubectl"]),
+        ("uncordon", &["kubectl"]),
+        ("drain", &["kubectl"]),
+        ("unschedulable", &["kubectl"]),
+        ("delete", &["kubectl"]),
+        ("kill", &["kubectl"]),
+        ("recreated", &["kubectl", "delete"]),
+        ("remove", &["kubectl"]),
+        ("trigger", &["kubectl"]),
+        ("kick off", &["kubectl"]),
+        ("manually", &["kubectl"]),
+        ("exec", &["kubectl"]),
+        ("inside", &["kubectl", "exec"]),
+        ("nslookup", &["kubectl"]),
+        ("hpa", &["kubectl"]),
+        ("autoscaler", &["kubectl"]),
+        ("pdb", &["kubectl"]),
+        ("disruption", &["kubectl"]),
+        ("quota", &["kubectl"]),
+        ("limit range", &["kubectl"]),
+        ("namespaces", &["kubectl"]),
+        ("storage class", &["kubectl"]),
+        ("persistent volumes", &["kubectl"]),
+        ("crd", &["kubectl"]),
+        ("crds", &["kubectl"]),
+        ("custom resource", &["kubectl"]),
+        ("custom resources", &["kubectl"]),
+        ("api-resources", &["kubectl"]),
+        ("cert-manager", &["kubectl"]),
+        ("gateway", &["kubectl"]),
+        ("apply", &["kubectl"]),
+        ("pv", &["kubectl"]),
+        ("reclaim", &["kubectl"]),
+        ("horizontal", &["kubectl"]),
+        ("auth", &["kubectl"]),
+        ("istio", &["kubectl"]),
+        ("virtualservice", &["kubectl"]),
+        ("resolv.conf", &["kubectl", "exec"]),
         ("config map", &["configmap"]),
         ("env vars", &["configmap"]),
         ("k8s secret", &["k8s", "secret"]),

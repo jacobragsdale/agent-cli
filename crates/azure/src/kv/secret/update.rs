@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::client::{from_unix, text};
-use crate::kv::{API_VERSION, base, holder, item_ref, last_segment, put, secrets, segment};
+use crate::kv::{API_VERSION, base, found, holder, item_ref, last_segment, put, segment, tags};
 
 /// The service's own cap on a secret's value.
 const LIMIT: usize = 25 * 1024;
@@ -87,10 +87,17 @@ fn secret_update(ctx: &Ctx, args: SecretUpdateArgs) -> Result<Updated> {
     let value = Secret::new(text_in.text);
     let vault = holder(ctx, "secrets", &wanted.name, wanted.vault.as_deref())?;
     // An update keeps what describes the secret; a PUT alone would drop it.
-    let Some(current) = secrets(ctx, &vault, false)?
-        .into_iter()
-        .find(|row| row.name.eq_ignore_ascii_case(&wanted.name))
-    else {
+    // The one secret's GET, not the vault's listing: Key Vault has no
+    // metadata-only read of a current version, so its value comes too and is
+    // dropped here, unread.
+    // ponytail: a disabled current version refuses the GET (403); its tags
+    // then need `kv version list` and a PUT by hand.
+    let url = format!(
+        "{}secrets/{}?api-version={API_VERSION}",
+        base(&vault),
+        segment(&wanted.name)
+    );
+    let Some(current) = found(ctx, &vault, &url)? else {
         return Err(Failure::not_found(format!(
             "no secret {} in {}; update adds a version to one that exists",
             wanted.name, vault.name
@@ -98,8 +105,14 @@ fn secret_update(ctx: &Ctx, args: SecretUpdateArgs) -> Result<Updated> {
         .hint(format!("agent-cli kv secret list --vault {}", vault.name))
         .into());
     };
-    let content_type = args.content_type.or(current.content_type);
-    let mut body = json!({"value": value.expose(), "tags": current.tags});
+    // `…/secrets/NAME/VERSION`: the name as the vault spells it.
+    let name = text(&current["id"])
+        .and_then(|id| Some(id.split("/secrets/").nth(1)?.split('/').next()?.to_owned()))
+        .unwrap_or_else(|| wanted.name.clone());
+    let tags = tags(&current);
+    let content_type = args.content_type.or_else(|| text(&current["contentType"]));
+    drop(current);
+    let mut body = json!({"value": value.expose(), "tags": tags});
     if let Some(content_type) = &content_type {
         body["contentType"] = json!(content_type);
     }
@@ -109,7 +122,7 @@ fn secret_update(ctx: &Ctx, args: SecretUpdateArgs) -> Result<Updated> {
     let url = format!(
         "{}secrets/{}?api-version={API_VERSION}",
         base(&vault),
-        segment(&current.name)
+        segment(&name)
     );
     let answer = put(ctx, &vault, &url, body.to_string().into_bytes())?;
     let version = last_segment(&answer);
@@ -117,15 +130,15 @@ fn secret_update(ctx: &Ctx, args: SecretUpdateArgs) -> Result<Updated> {
         id: format!(
             "{}/{}/{}",
             vault.name,
-            current.name,
+            name,
             version.as_deref().unwrap_or_default()
         ),
         vault: vault.name.clone(),
-        name: current.name,
+        name,
         version,
         content_type: text(&answer["contentType"]),
         expires: from_unix(&answer["attributes"]["exp"]),
-        tags: current.tags,
+        tags,
     })
 }
 
@@ -168,7 +181,7 @@ mod tests {
     use serde_json::json;
 
     use crate::KV;
-    use crate::testing::{self, SERIAL, listing};
+    use crate::testing::{self, SERIAL};
 
     const VALUE: &str = "n3w-fixture-value-7Qx";
 
@@ -187,10 +200,15 @@ mod tests {
         (outcome, transport)
     }
 
+    /// The inventory, then the one secret's GET: its value comes with it.
     fn reads() -> Vec<Answer> {
         vec![
             testing::inventory(vec![testing::vault("kv-contoso-dev")]),
-            listing("kv-contoso-dev", &["db-password"]),
+            Answer::json(&json!({
+                "value": "old-fixture-value", "contentType": "text/plain",
+                "id": "https://kv-contoso-dev.vault.azure.net/secrets/db-password/1a2b",
+                "tags": {"owner": "platform"}, "attributes": {"enabled": true},
+            })),
         ]
     }
 
@@ -218,6 +236,11 @@ mod tests {
         assert_eq!(outcome.json()["id"], "kv-contoso-dev/db-password/9d8c");
         assert!(!outcome.stdout.contains(VALUE), "{}", outcome.stdout);
         assert!(!outcome.stderr.contains(VALUE), "{}", outcome.stderr);
+        assert!(
+            !outcome.stdout.contains("old-fixture-value"),
+            "{}",
+            outcome.stdout
+        );
         let sent = &transport.sent()[2];
         assert_eq!(
             sent.url,
@@ -308,7 +331,21 @@ mod tests {
         );
         assert_eq!(outcome.code, 2, "{outcome:?}");
 
-        let (outcome, _) = update(&["kv", "secret", "update", "nope", "-"], reads());
+        let (outcome, transport) = update(
+            &["kv", "secret", "update", "nope", "-"],
+            vec![
+                testing::inventory(vec![testing::vault("kv-contoso-dev")]),
+                Answer::status(
+                    404,
+                    r#"{"error":{"code":"SecretNotFound","message":"A secret with (name/id) nope was not found in this key vault."}}"#,
+                ),
+            ],
+        );
         assert_eq!(outcome.code, 4, "{outcome:?}");
+        assert_eq!(
+            transport.sent()[1].url,
+            "https://kv-contoso-dev.vault.azure.net/secrets/nope?api-version=7.4",
+            "one secret's GET, not the vault's listing"
+        );
     }
 }

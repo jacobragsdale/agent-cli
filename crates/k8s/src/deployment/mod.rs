@@ -3,9 +3,6 @@
 pub(crate) mod diff;
 pub(crate) mod get;
 pub(crate) mod list;
-pub(crate) mod restart;
-pub(crate) mod scale;
-pub(crate) mod update;
 pub(crate) mod wait;
 
 use agent_cli_core::{Ctx, Failure};
@@ -21,7 +18,7 @@ use crate::pod::images;
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct DeploymentRow {
-    /// `cluster/namespace/name`: what `deployment restart`, `scale` and `wait` take.
+    /// `cluster/namespace/name`: what `deployment get`, `diff` and `wait` take.
     id: String,
     name: String,
     /// Only when the listing spans namespaces.
@@ -122,7 +119,7 @@ pub struct Revision {
 }
 
 /// A deployment's revisions, newest first, from its ReplicaSets in `listed`:
-/// what `deployment get` shows and `deployment update --revision` takes.
+/// what `deployment get` shows and `kubectl rollout undo --to-revision` takes.
 fn revisions(listed: &Value, name: &str) -> Vec<Revision> {
     let mut found: Vec<Revision> = items(listed)
         .filter(|held| held["kind"] == "ReplicaSet" && owned_by(held, "Deployment", name))
@@ -201,8 +198,8 @@ const KINDS: &[&str] = &[
     "service",
 ];
 
-/// A paused deployment's rollout does not move until someone resumes it,
-/// which agent-cli leaves to kubectl: waiting or restarting would only wait.
+/// A paused deployment's rollout does not move until someone resumes it:
+/// waiting would only wait.
 fn refuse_paused(ctx: &Ctx, target: &Target, object: &str) -> Result<()> {
     if !object.starts_with("deployment/") {
         return Ok(());
@@ -219,7 +216,8 @@ fn refuse_paused(ctx: &Ctx, target: &Target, object: &str) -> Result<()> {
         target.id(&current)
     ))
     .hint(format!(
-        "kubectl rollout resume {object} --namespace {namespace}, then run this again"
+        "agent-cli k8s kubectl run --cluster {} -- rollout resume {object} -n {namespace}, then run this again",
+        target.scope
     ))
     .into())
 }
@@ -249,109 +247,16 @@ mod tests {
     use crate::testing::run;
 
     #[test]
-    fn restart_and_scale_refuse_kinds_they_cannot_act_on() {
-        for (argv, want) in [
-            (
-                &["k8s", "deployment", "restart", "replicaset/x", "--yes"][..],
-                "a replicaset cannot be restarted",
-            ),
-            (
-                &[
-                    "k8s",
-                    "deployment",
-                    "scale",
-                    "daemonset/x",
-                    "--replicas",
-                    "2",
-                    "--yes",
-                ][..],
-                "a daemonset cannot be scaled",
-            ),
-            (
-                &[
-                    "k8s",
-                    "deployment",
-                    "restart",
-                    "job/nightly-report",
-                    "--yes",
-                ][..],
-                "a job cannot be restarted",
-            ),
-        ] {
-            let outcome = run(argv);
-            assert_eq!(outcome.code, 2, "{outcome:?}");
-            assert!(outcome.stderr.contains(want), "{}", outcome.stderr);
-        }
-    }
-
-    #[test]
-    fn a_namespace_and_name_id_works_where_a_kind_and_name_does() {
+    fn a_namespace_and_name_id_works_where_a_name_and_flag_do() {
         let outcome = run(&[
             "k8s",
             "deployment",
-            "restart",
+            "get",
             "dev/orders-api",
-            "--dry-run",
+            "--fields",
+            "id",
         ]);
         assert_eq!(outcome.code, 0, "{outcome:?}");
-        let planned = outcome.json()["would"][0]["run"].to_string();
-        assert!(
-            planned.contains(r#""-n","dev""#) && planned.contains("deployment/orders-api"),
-            "{planned}"
-        );
-    }
-
-    #[test]
-    fn restart_and_scale_plan_under_dry_run_and_scale_reads_the_count_first() {
-        let outcome = run(&["k8s", "deployment", "restart", "orders-api", "--dry-run"]);
-        assert_eq!(outcome.code, 0, "{outcome:?}");
-        assert_eq!(
-            outcome.json()["would"][0]["run"],
-            json!([
-                "kubectl",
-                "--context",
-                "aks-qa",
-                "--request-timeout=10s",
-                "rollout",
-                "restart",
-                "deployment/orders-api",
-                "-n",
-                "dev"
-            ])
-        );
-        let outcome = run(&[
-            "k8s",
-            "deployment",
-            "scale",
-            "statefulset/redis",
-            "--replicas",
-            "0",
-            "--dry-run",
-        ]);
-        assert_eq!(outcome.code, 0, "{outcome:?}");
-        assert_eq!(
-            outcome.json()["would"][0]["run"].as_array().unwrap()[4..],
-            json!(["scale", "statefulset/redis", "--replicas=0", "-n", "dev"])
-                .as_array()
-                .unwrap()[..]
-        );
-
-        let outcome = run(&[
-            "k8s",
-            "deployment",
-            "scale",
-            "orders-api",
-            "--replicas",
-            "4",
-            "--yes",
-        ]);
-        assert_eq!(outcome.code, 0, "{outcome:?}");
-        assert_eq!(
-            outcome.json(),
-            json!({"cluster": "qa", "namespace": "dev", "object": "deployment/orders-api",
-                   "said": "deployment/orders-api scaled", "replicas": 4, "previous": 2})
-        );
-        let outcome = run(&["k8s", "deployment", "restart", "orders-api", "--yes"]);
-        assert_eq!(outcome.json()["said"], "deployment/orders-api restarted");
+        assert_eq!(outcome.json(), json!({"id": "qa/dev/orders-api"}));
     }
 }

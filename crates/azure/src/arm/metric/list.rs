@@ -1,6 +1,9 @@
 //! `arm metric list`: Azure Monitor's platform metrics on any resource,
 //! `metrics` for the ones named, else `metricDefinitions`, so an agent can
-//! pick a name before it asks.
+//! pick a name before it asks. A `--filter` on a dimension splits a metric
+//! into a series per value (`LUN eq '*'`), and each series is a row.
+
+use std::collections::BTreeMap;
 
 use agent_cli_core::{Ctx, Failure, Request, Span, When, command, percent_encode};
 use anyhow::Result;
@@ -39,7 +42,13 @@ pub struct MetricListArgs {
     /// How a point combines the samples in it (default the metric's own)
     #[arg(long, value_parser = PossibleValuesParser::new(AGGREGATIONS))]
     aggregation: Option<String>,
-    /// The newest points per metric, or the definitions, to return
+    /// Split or narrow by dimension, as Azure's $filter: "LUN eq '*'", "Lun eq '0' and Tier eq 'P6'"
+    #[arg(long)]
+    filter: Option<String>,
+    /// A custom metric namespace (the resource's own when left out); not --namespace, which names a k8s namespace
+    #[arg(long)]
+    metric_namespace: Option<String>,
+    /// The newest points per series, or the definitions, to return
     #[arg(long, default_value_t = 50)]
     limit: usize,
 }
@@ -51,6 +60,9 @@ pub struct MetricRow {
     unit: Option<String>,
     /// Without --metric, what it can be read as, its default first.
     aggregations: Vec<String>,
+    /// The series' dimension values, under --filter; without --metric, the
+    /// dimensions --filter can name (each as "").
+    dimensions: BTreeMap<String, String>,
     /// Oldest first, the newest --limit of them.
     points: Vec<Point>,
 }
@@ -111,8 +123,15 @@ fn metric_list(ctx: &Ctx, args: MetricListArgs) -> Result<Vec<MetricRow>> {
             })?
             .json()
     };
+    let namespace = args
+        .metric_namespace
+        .as_deref()
+        .map(|namespace| format!("&metricnamespace={}", encoded(namespace)))
+        .unwrap_or_default();
     if args.metric.is_empty() {
-        let answer = get(format!("{base}/metricDefinitions?api-version={API}"))?;
+        let answer = get(format!(
+            "{base}/metricDefinitions?api-version={API}{namespace}"
+        ))?;
         let rows = list(&answer["value"])
             .iter()
             .map(|held| {
@@ -128,6 +147,11 @@ fn metric_list(ctx: &Ctx, args: MetricListArgs) -> Result<Vec<MetricRow>> {
                     metric: text(&held["name"]["value"]).unwrap_or_default(),
                     unit: text(&held["unit"]),
                     aggregations,
+                    dimensions: list(&held["dimensions"])
+                        .iter()
+                        .filter_map(|dimension| text(&dimension["value"]))
+                        .map(|dimension| (dimension, String::new()))
+                        .collect(),
                     points: Vec::new(),
                 }
             })
@@ -149,17 +173,25 @@ fn metric_list(ctx: &Ctx, args: MetricListArgs) -> Result<Vec<MetricRow>> {
     if let Some(aggregation) = &args.aggregation {
         url.push_str(&format!("&aggregation={aggregation}"));
     }
+    if let Some(filter) = &args.filter {
+        url.push_str(&format!("&$filter={}", encoded(filter)));
+    }
+    url.push_str(&namespace);
     let answer = get(url)?;
     let wanted: Vec<&str> = args
         .aggregation
         .as_deref()
         .map_or(AGGREGATIONS.to_vec(), |one| vec![one]);
-    Ok(list(&answer["value"])
-        .iter()
-        .map(|held| {
-            let metric = text(&held["name"]["value"]).unwrap_or_default();
-            // Without a dimension filter Azure answers one series.
-            let mut points: Vec<Point> = list(&held["timeseries"][0]["data"])
+    let mut rows = Vec::new();
+    for held in list(&answer["value"]) {
+        let metric = text(&held["name"]["value"]).unwrap_or_default();
+        // One series without --filter; one per dimension value with it.
+        for series in list(&held["timeseries"]) {
+            let dimensions: BTreeMap<String, String> = list(&series["metadatavalues"])
+                .iter()
+                .filter_map(|pair| Some((text(&pair["name"]["value"])?, text(&pair["value"])?)))
+                .collect();
+            let mut points: Vec<Point> = list(&series["data"])
                 .iter()
                 .filter_map(|point| {
                     Some(Point {
@@ -176,20 +208,22 @@ fn metric_list(ctx: &Ctx, args: MetricListArgs) -> Result<Vec<MetricRow>> {
                 ));
                 points.drain(..points.len() - args.limit);
             }
-            MetricRow {
-                metric,
+            rows.push(MetricRow {
+                metric: metric.clone(),
                 unit: text(&held["unit"]),
                 aggregations: args.aggregation.iter().cloned().collect(),
+                dimensions,
                 points,
-            }
-        })
-        .collect())
+            });
+        }
+    }
+    Ok(rows)
 }
 
 command! {
     pub METRIC_LIST = ["arm", "metric", "list"], Read,
     "Get Azure Monitor metric points for any Azure resource, or list its metrics",
-    keywords: ["monitor", "iops", "throttled", "throttling", "cpu", "percentage", "consumed", "bandwidth", "latency", "insights", "disk"],
+    keywords: ["monitor", "iops", "throttled", "throttling", "cpu", "percentage", "consumed", "bandwidth", "latency", "insights", "disk", "dimension", "split"],
     example: "arm metric list pvc-7c3e9a1b-4d2f-4e8a-9b6c-1f0e2d3c4b5a --metric 'Composite Disk Write Operations/sec' --since 3h --interval 5m --fields metric,points",
     run: metric_list,
 }
@@ -237,6 +271,49 @@ mod tests {
             format!(
                 "https://management.azure.com{DISK}/providers/Microsoft.Insights/metricDefinitions?api-version=2018-01-01"
             )
+        );
+    }
+
+    #[test]
+    fn a_dimension_filter_gives_every_series_its_own_row_with_its_values() {
+        let series = |lun: &str, value: f64| {
+            json!({"metadatavalues": [{"name": {"value": "LUN"}, "value": lun}],
+                "data": [{"timeStamp": "2026-09-29T11:00:00Z", "average": value}]})
+        };
+        let (outcome, transport) = azure(
+            &[crate::ARM],
+            &[
+                "arm",
+                "metric",
+                "list",
+                DISK,
+                "--metric",
+                "Data Disk IOPS Consumed Percentage",
+                "--filter",
+                "LUN eq '*'",
+                "--metric-namespace",
+                "microsoft.compute/virtualmachinescalesets",
+                "--since",
+                "2026-09-29T11:00:00Z",
+                "--until",
+                "2026-09-29T12:00:00Z",
+            ],
+            vec![Answer::json(
+                &json!({"value": [{"name": {"value": "Data Disk IOPS Consumed Percentage"},
+                "unit": "Percent", "timeseries": [series("0", 77.0), series("1", 3.5)]}]}),
+            )],
+        );
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        let rows = outcome.json();
+        assert_eq!(rows[0]["dimensions"], json!({"LUN": "0"}), "{rows}");
+        assert_eq!(rows[1]["dimensions"], json!({"LUN": "1"}));
+        assert_eq!(rows[1]["points"][0]["value"], 3.5);
+        assert!(
+            transport.sent()[0].url.ends_with(
+                "&$filter=LUN%20eq%20%27%2A%27&metricnamespace=microsoft.compute%2Fvirtualmachinescalesets"
+            ),
+            "{}",
+            transport.sent()[0].url
         );
     }
 

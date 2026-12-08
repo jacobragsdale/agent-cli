@@ -44,8 +44,17 @@ pub struct ClusterDetail {
     /// The kubelet's managed identity (ARM id), which pulls images and
     /// reads disks.
     identity: Option<String>,
+    /// The control plane's identity's principal id, which `arm role list
+    /// --principal` takes: what joins the cluster's subnet or DNS zone.
+    control_plane_principal: Option<String>,
     /// The add-ons switched on.
     addons: Vec<String>,
+    /// The workspace (ARM id) Container Insights writes to,
+    /// which `arm log run --workspace` takes.
+    insights_workspace: Option<String>,
+    /// The Application Gateway (ARM id) the AGIC add-on drives, which `net
+    /// appgw get` takes.
+    app_gateway: Option<String>,
     /// none, patch, stable, rapid or node-image.
     auto_upgrade: Option<String>,
     node_os_upgrade: Option<String>,
@@ -95,6 +104,20 @@ pub struct Window {
     duration_hours: Option<u64>,
     /// The legacy `default` configuration's allowed hours.
     time_in_week: Option<Value>,
+}
+
+/// An add-on's `config` key, the add-on and key matched in any case: ARM
+/// has written both `omsagent` and `omsAgent`.
+fn addon_config(addons: &Value, addon: &str, key: &str) -> Option<String> {
+    let (_, held) = addons
+        .as_object()?
+        .iter()
+        .find(|(name, held)| name.eq_ignore_ascii_case(addon) && held["enabled"] == true)?;
+    let (_, value) = held["config"]
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(key))?;
+    text(value)
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -150,6 +173,30 @@ fn cluster_get(ctx: &Ctx, args: ClusterGetArgs) -> Result<ClusterDetail> {
             .as_bool()
             .unwrap_or(false),
         identity: text(&props["identityProfile"]["kubeletidentity"]["resourceId"]),
+        // A user-assigned control-plane identity has its principal under its id.
+        control_plane_principal: text(&cluster["identity"]["principalId"]).or_else(|| {
+            cluster["identity"]["userAssignedIdentities"]
+                .as_object()?
+                .values()
+                .find_map(|held| text(&held["principalId"]))
+        }),
+        insights_workspace: addon_config(
+            &props["addonProfiles"],
+            "omsagent",
+            "logAnalyticsWorkspaceResourceID",
+        ),
+        app_gateway: addon_config(
+            &props["addonProfiles"],
+            "ingressApplicationGateway",
+            "effectiveApplicationGatewayId",
+        )
+        .or_else(|| {
+            addon_config(
+                &props["addonProfiles"],
+                "ingressApplicationGateway",
+                "applicationGatewayId",
+            )
+        }),
         addons: props["addonProfiles"]
             .as_object()
             .into_iter()
@@ -207,7 +254,7 @@ fn next(ctx: &Ctx, detail: &ClusterDetail) {
 command! {
     pub CLUSTER_GET = ["aks", "cluster", "get"], Read,
     "Show an AKS cluster: network, private API server, identity, addons, auto-upgrade",
-    keywords: ["cni", "oidc", "issuer", "workload", "kubelet", "maintenance", "window", "outbound", "fqdn", "plugin", "dns"],
+    keywords: ["cni", "oidc", "issuer", "workload", "kubelet", "maintenance", "window", "outbound", "fqdn", "plugin", "dns", "agic", "omsagent", "principal"],
     example: "aks cluster get aks-contoso-prod --fields network,api_server,identity",
     run: cluster_get,
 }
@@ -225,6 +272,7 @@ mod tests {
     fn cluster(state: &str) -> Answer {
         Answer::json(&json!({
             "id": ID, "name": "aks-contoso-dev", "location": "eastus",
+            "identity": {"type": "SystemAssigned", "principalId": "00000000-0000-4000-8000-0000000000c9"},
             "sku": {"name": "Base", "tier": "Standard"},
             "properties": {
                 "provisioningState": state, "powerState": {"code": "Running"},
@@ -240,7 +288,9 @@ mod tests {
                 "oidcIssuerProfile": {"enabled": true, "issuerURL": "https://eastus.oic.prod-aks.azure.com/t/c/"},
                 "securityProfile": {"workloadIdentity": {"enabled": true}},
                 "identityProfile": {"kubeletidentity": {"resourceId": "/subscriptions/s/resourceGroups/mc/providers/Microsoft.ManagedIdentity/userAssignedIdentities/aks-contoso-dev-agentpool", "clientId": "c"}},
-                "addonProfiles": {"azureKeyvaultSecretsProvider": {"enabled": true}, "azurepolicy": {"enabled": false}},
+                "addonProfiles": {"azureKeyvaultSecretsProvider": {"enabled": true}, "azurepolicy": {"enabled": false},
+                    "omsAgent": {"enabled": true, "config": {"logAnalyticsWorkspaceResourceID": "/subscriptions/s/resourceGroups/rg-contoso/providers/Microsoft.OperationalInsights/workspaces/log-contoso-dev"}},
+                    "ingressApplicationGateway": {"enabled": true, "config": {"effectiveApplicationGatewayId": "/subscriptions/s/resourceGroups/mc/providers/Microsoft.Network/applicationGateways/agw-1"}}},
                 "autoUpgradeProfile": {"upgradeChannel": "patch", "nodeOSUpgradeChannel": "NodeImage"},
                 "nodeResourceGroup": "MC_rg-contoso_aks-contoso-dev_eastus",
             },
@@ -287,7 +337,25 @@ mod tests {
             got["identity"].as_str().unwrap().rsplit('/').next(),
             Some("aks-contoso-dev-agentpool")
         );
-        assert_eq!(got["addons"], json!(["azureKeyvaultSecretsProvider"]));
+        assert_eq!(
+            got["addons"],
+            json!([
+                "azureKeyvaultSecretsProvider",
+                "omsAgent",
+                "ingressApplicationGateway"
+            ])
+        );
+        assert!(
+            got["insights_workspace"]
+                .as_str()
+                .unwrap()
+                .ends_with("/workspaces/log-contoso-dev")
+        );
+        assert!(got["app_gateway"].as_str().unwrap().ends_with("/agw-1"));
+        assert_eq!(
+            got["control_plane_principal"],
+            "00000000-0000-4000-8000-0000000000c9"
+        );
         assert_eq!(
             got["maintenance"][0]["schedule"]["weekly"]["dayOfWeek"],
             "Sunday"

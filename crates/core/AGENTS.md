@@ -1,6 +1,6 @@
 # agent-cli-core: the API a domain uses
 
-`src/lib.rs` re-exports each name below and `anyhow`, `clap`, `schemars`,
+`src/lib.rs` re-exports each name below, `anyhow`, `clap`, `schemars`,
 `serde_json`.
 
 ## Registry
@@ -14,11 +14,11 @@
 - `run`, `run_with`, `command_help`, `Quality`, `quality`.
 
 ## Ctx: the door for every effect
-- `Ctx`: `read(op)`, `write(effect, op)` (--dry-run, --yes, policy),
-  `note`, `env`, `section`, `config`, `cache`, `deadline`, `remaining`,
-  `long_text` (`LongText`), `save` (`--output`), `session` and
-  `keep_session` (a sign-in in RAM); `Op`.
-- `Policy`: Allow, Confirm (exit 2 until `--confirm-prod`), ReadOnly.
+- `Ctx`: `read(op)`, `write(effect, op)` (dry run, --yes, policy),
+  `note`, `usage_detail`, `env`, `section`,
+  `config`, `cache`, `deadline`, `remaining`, `long_text` (`LongText`),
+  `save` (`--output`), `session`, `keep_session` (sign-in, RAM); `Op`.
+- `Policy`: Allow, Confirm (exit 2 till --confirm-prod), ReadOnly.
   `enter_scope(noun, name, Policy::entry(..)?)` where a domain picks its
   scope; `policy()`, `read_only()`: the entry's, else its section's.
 - `Globals`, `Setup` (`state_dir`; `runtime_dir`, RAM: `az` tokens,

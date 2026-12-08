@@ -33,13 +33,18 @@ fn event_list(ctx: &Ctx, args: EventListArgs) -> Result<Vec<EventRow>> {
         }
         (None, Some(raw)) if raw.contains('/') => {
             let (target, pod) = args.at.named(ctx, raw)?;
-            let listed = target.json(ctx, &["get", "events", "-o", "json"])?;
+            let listed = pod_events(ctx, &target, &pod)?;
             (target, Some(pod), listed)
         }
-        (None, other) => {
+        (None, Some(pod)) => {
+            let target = args.at.listing(ctx)?;
+            let listed = pod_events(ctx, &target, pod)?;
+            (target, Some(pod.to_owned()), listed)
+        }
+        (None, None) => {
             let target = args.at.listing(ctx)?;
             let listed = target.json(ctx, &["get", "events", "-o", "json"])?;
-            (target, other.map(str::to_owned), listed)
+            (target, None, listed)
         }
     };
     let mut rows: Vec<_> = items(&listed)
@@ -58,6 +63,15 @@ fn event_list(ctx: &Ctx, args: EventListArgs) -> Result<Vec<EventRow>> {
         rows.into_iter().map(|(_, row)| row).collect(),
         args.limit,
     ))
+}
+
+/// One pod's events, selected by the API server rather than read whole.
+fn pod_events(ctx: &Ctx, target: &Target, pod: &str) -> Result<Value> {
+    let selector = format!("involvedObject.kind=Pod,involvedObject.name={pod}");
+    target.json(
+        ctx,
+        &["get", "events", "-o", "json", "--field-selector", &selector],
+    )
 }
 
 /// The events about one object of any kind, by kind and name. Whether the

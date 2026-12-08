@@ -367,11 +367,11 @@ expect = "aks nodepool get"
 
 [[query]]
 text = "add nodes to the system node pool"
-expect = "aks nodepool scale"
+expect = "arm rest run"
 
 [[query]]
 text = "scale the agent pool to 5 nodes"
-expect = "aks nodepool scale"
+expect = "arm rest run"
 
 [[query]]
 text = "which kubernetes version upgrade is available for aks"
@@ -1030,3 +1030,85 @@ expect = "entra principal diff"
 [[query]]
 text = "compare the groups and roles of two users in entra"
 expect = "entra principal diff"
+
+# ---------- arm: REST calls and Azure Monitor ----------
+
+[[query]]
+text = "call the azure rest api like az rest"
+expect = "arm rest run"
+
+[[query]]
+text = "call listKeys on a storage account through az rest"
+expect = "arm rest run"
+
+[[query]]
+text = "az rest put to change a property arm has no command for"
+expect = "arm rest run"
+
+[[query]]
+text = "list a web app's app settings with az rest"
+expect = "arm rest run"
+
+[[query]]
+text = "follow the nextlink of an arm list call"
+expect = "arm rest run"
+
+[[query]]
+text = "which log analytics workspaces are there"
+expect = "arm workspace list"
+
+[[query]]
+text = "find the workspace id container insights writes to"
+expect = "arm workspace list"
+
+[[query]]
+text = "query azure log analytics"
+expect = "arm log run"
+
+[[query]]
+text = "run a kql query against the log analytics workspace"
+expect = "arm log run"
+
+[[query]]
+text = "ContainerLogV2 query in log analytics for the worker pod"
+expect = "arm log run"
+
+[[query]]
+text = "query KubeEvents in log analytics for backoff"
+expect = "arm log run"
+
+[[query]]
+text = "kql over AzureDiagnostics for key vault access denied"
+expect = "arm log run"
+
+[[query]]
+text = "app insights exceptions in the last hour"
+expect = "arm log run"
+
+[[query]]
+text = "which azure monitor alerts fired today"
+expect = "arm alert list"
+
+[[query]]
+text = "list firing sev1 alerts on the cluster"
+expect = "arm alert list"
+
+[[query]]
+text = "did an azure alert fire on the aks cluster last night"
+expect = "arm alert list"
+
+[[query]]
+text = "where does the aks cluster send its diagnostic logs"
+expect = "arm diagnostic list"
+
+[[query]]
+text = "which log analytics workspace does the key vault send its logs to"
+expect = "arm diagnostic list"
+
+[[query]]
+text = "diagnostic settings of the application gateway"
+expect = "arm diagnostic list"
+
+[[query]]
+text = "split the disk iops metric by lun dimension"
+expect = "arm metric list"

@@ -10,8 +10,9 @@ use crate::kubectl::{At, Target, non_empty};
 use crate::shape::{Condition, EventRow, conditions, events_for};
 
 use super::{
-    ContainerRow, PodRow, Probe, Volume, containers, csi_classes, key_vault_ids, previous_logs,
-    probes, row, running, sized, status_word, strings, volumes,
+    ContainerRow, PodRow, Probe, Volume, containers, csi_classes, ephemeral_containers,
+    init_containers, key_vault_ids, previous_logs, probes, row, running, sized, status_word,
+    strings, volumes,
 };
 
 #[derive(clap::Args)]
@@ -47,6 +48,10 @@ pub struct PodDetail {
     service_account: Option<String>,
     owner: Option<String>,
     containers: Vec<ContainerRow>,
+    /// The ones that run to completion first, in order: why a pod is `Init:…`.
+    init_containers: Vec<ContainerRow>,
+    /// The ones `kubectl debug` added.
+    ephemeral_containers: Vec<ContainerRow>,
     ports: Vec<PortRow>,
     probes: Vec<Probe>,
     /// Container to its resource requests: `{"api": {"cpu": "250m"}}`.
@@ -63,6 +68,8 @@ pub struct PodDetail {
     /// The five newest events about it, newest first.
     events: Vec<EventRow>,
     labels: BTreeMap<String, String>,
+    /// All but kubectl's copy of the applied manifest.
+    annotations: BTreeMap<String, String>,
     /// The manifest, with --yaml.
     text: Option<String>,
 }
@@ -122,6 +129,14 @@ fn pod_get(ctx: &Ctx, args: PodGetArgs) -> Result<PodDetail> {
     }
     let spec = &item["spec"];
     let in_namespace = |name: &str| format!("{}/{namespace}/{name}", target.scope);
+    // Two more reads that wait on nothing but the pod: run them together.
+    let (secret_refs, events) = std::thread::scope(|threads| {
+        let refs = threads.spawn(|| secret_refs(ctx, &target, &item));
+        let events = events_for(ctx, &target, &item);
+        (refs.join().unwrap_or_default(), events)
+    });
+    let mut annotations = strings(&item["metadata"]["annotations"]);
+    annotations.remove("kubectl.kubernetes.io/last-applied-configuration");
     Ok(PodDetail {
         ips: item["status"]["podIPs"]
             .as_array()
@@ -144,8 +159,8 @@ fn pod_get(ctx: &Ctx, args: PodGetArgs) -> Result<PodDetail> {
             .flatten()
             .map(toleration)
             .collect(),
-        secret_refs: secret_refs(ctx, &target, &item),
-        events: events_for(ctx, &target, &item),
+        secret_refs,
+        events,
         id,
         name: summary.name,
         namespace,
@@ -157,8 +172,11 @@ fn pod_get(ctx: &Ctx, args: PodGetArgs) -> Result<PodDetail> {
         ip: non_empty(&item["status"]["podIP"]).map(str::to_owned),
         owner: summary.owner,
         containers,
+        init_containers: init_containers(&item),
+        ephemeral_containers: ephemeral_containers(&item),
         conditions: conditions(&item),
         labels: strings(&item["metadata"]["labels"]),
+        annotations,
         text: None,
     })
 }
@@ -290,6 +308,30 @@ mod tests {
     use crate::testing::run;
 
     #[test]
+    fn pod_get_shows_init_containers_mounts_and_why_a_container_waits() {
+        let outcome = crate::testing::k8s(&[
+            "k8s",
+            "pod",
+            "get",
+            "qa/uat/billing-api-9f1b7d-uat02",
+            "--fields",
+            "containers,init_containers",
+        ]);
+        assert_eq!(outcome.code, 0, "{outcome:?}");
+        let pod = outcome.json();
+        assert_eq!(
+            pod["containers"][0]["message"],
+            "Back-off pulling image \"contosoacr.azurecr.io/team/billing-api:0.10.0\""
+        );
+        assert_eq!(
+            pod["containers"][0]["mounts"],
+            json!(["config at /etc/billing (ro)"])
+        );
+        assert_eq!(pod["init_containers"][0]["name"], "migrate");
+        assert_eq!(pod["init_containers"][0]["state"], "Completed");
+    }
+
+    #[test]
     fn pod_get_describes_containers_with_the_last_termination() {
         let outcome = run(&["k8s", "pod", "get", "orders-worker-5c4d3e-q8zt"]);
         assert_eq!(outcome.code, 0, "{outcome:?}");
@@ -303,7 +345,8 @@ mod tests {
             json!({
                 "name": "api", "image": "contosoacr.azurecr.io/team/orders-worker:1.2.3",
                 "digest": "sha256:656e536a8d9d94acc380c0e37def06fffd0fcd9d8639b7d8caced4c537ab29b1",
-                "ready": false, "restarts": 17, "state": "CrashLoopBackOff", "last_termination": "Error (exit 1)",
+                "ready": false, "restarts": 17, "state": "CrashLoopBackOff", "message": "back-off 5m0s",
+                "last_termination": "Error (exit 1)",
             })
         );
         assert_eq!(

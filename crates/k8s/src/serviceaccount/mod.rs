@@ -17,7 +17,7 @@ const CLIENT_ID: &str = "azure.workload.identity/client-id";
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ServiceAccountRow {
-    /// `cluster/namespace/name`: what `serviceaccount get` and `access list --as` take.
+    /// `cluster/namespace/name`: what `serviceaccount get` takes.
     id: String,
     name: String,
     /// Only when the listing spans namespaces.

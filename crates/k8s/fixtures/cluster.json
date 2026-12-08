@@ -667,16 +667,43 @@
     },
     "spec": {
      "nodeName": "aks-np1-vmss000000",
+     "initContainers": [
+      {
+       "name": "migrate",
+       "image": "contosoacr.azurecr.io/team/billing-migrate:0.10.0"
+      }
+     ],
      "containers": [
       {
        "name": "api",
-       "image": "contosoacr.azurecr.io/team/billing-api:0.10.0"
+       "image": "contosoacr.azurecr.io/team/billing-api:0.10.0",
+       "volumeMounts": [
+        {
+         "name": "config",
+         "mountPath": "/etc/billing",
+         "readOnly": true
+        }
+       ]
       }
      ]
     },
     "status": {
      "phase": "Running",
      "podIP": "10.244.0.7",
+     "initContainerStatuses": [
+      {
+       "name": "migrate",
+       "image": "contosoacr.azurecr.io/team/billing-migrate:0.10.0",
+       "ready": false,
+       "restartCount": 0,
+       "state": {
+        "terminated": {
+         "reason": "Completed",
+         "exitCode": 0
+        }
+       }
+      }
+     ],
      "containerStatuses": [
       {
        "name": "api",
@@ -685,7 +712,8 @@
        "restartCount": 0,
        "state": {
         "waiting": {
-         "reason": "ImagePullBackOff"
+         "reason": "ImagePullBackOff",
+         "message": "Back-off pulling image \"contosoacr.azurecr.io/team/billing-api:0.10.0\""
         }
        }
       }
@@ -3435,11 +3463,73 @@
      "DB_HOST": "orders-db.prod.svc"
     }
    }
+  ],
+  "aks-locked": [
+   {
+    "kind": "Service",
+    "apiVersion": "v1",
+    "metadata": {
+     "name": "web",
+     "namespace": "web",
+     "creationTimestamp": "2026-09-01T00:00:00Z"
+    },
+    "spec": {
+     "type": "ClusterIP",
+     "clusterIP": "10.0.40.10",
+     "selector": {
+      "app": "web"
+     },
+     "ports": [
+      {
+       "name": "http",
+       "port": 80,
+       "targetPort": 8080,
+       "protocol": "TCP"
+      }
+     ]
+    }
+   },
+   {
+    "kind": "Ingress",
+    "apiVersion": "networking.k8s.io/v1",
+    "metadata": {
+     "name": "web",
+     "namespace": "web",
+     "creationTimestamp": "2026-09-01T00:00:00Z"
+    },
+    "spec": {
+     "ingressClassName": "nginx",
+     "rules": [
+      {
+       "host": "web.contoso.com",
+       "http": {
+        "paths": [
+         {
+          "path": "/",
+          "pathType": "Prefix",
+          "backend": {
+           "service": {
+            "name": "web",
+            "port": {
+             "number": 80
+            }
+           }
+          }
+         }
+        ]
+       }
+      }
+     ]
+    }
+   }
   ]
  },
  "forbidden": {
   "aks-prod": [
    "Secret"
+  ],
+  "aks-locked": [
+   "IngressClass"
   ]
  },
  "server": {

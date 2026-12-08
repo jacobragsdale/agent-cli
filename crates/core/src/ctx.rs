@@ -146,6 +146,8 @@ pub(crate) struct Meter {
     pub(crate) requests: AtomicU64,
     pub(crate) bytes: AtomicU64,
     pub(crate) processes: AtomicU64,
+    /// What the command's path cannot say ([`Ctx::usage_detail`]).
+    pub(crate) detail: Mutex<Option<String>>,
 }
 
 impl Meter {
@@ -299,6 +301,13 @@ impl Ctx {
     /// stdout carries data only.
     pub fn note(&self, text: impl Into<String>) {
         locked(&self.notes).push(text.into());
+    }
+
+    /// Words the usage log keeps beside the command, for a command whose
+    /// path does not say what it did: `k8s kubectl run`'s kubectl verb,
+    /// `arm rest run`'s method. Names only, never a value.
+    pub fn usage_detail(&self, words: impl Into<String>) {
+        *locked(&self.meter.detail) = Some(words.into());
     }
 
     /// Performs an op that changes nothing.
