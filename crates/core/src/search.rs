@@ -351,7 +351,8 @@ pub(crate) fn search_lines<'a>(
     let mut lines: Vec<String> = setup_line(domains, query, &hits).into_iter().collect();
     lines.extend(health_line(domains, query));
     let mut shown: Vec<&Command> = hits.iter().take(limit).map(|hit| hit.command).collect();
-    if !sure {
+    let answered_builtin = !lines.is_empty();
+    if !sure && !answered_builtin {
         let why = outside.map_or_else(String::new, |what| {
             format!(" ({what} is outside what agent-cli covers)")
         });
@@ -377,7 +378,11 @@ pub(crate) fn search_lines<'a>(
             Effect::Reveal | Effect::Varies | Effect::Write => 1,
             Effect::Destructive => 2,
         });
-    } else if hits.first().is_some_and(|hit| hit.coverage < 0.5) {
+    } else if sure && shown.is_empty() && lines.is_empty() {
+        lines.push(format!(
+            "No enabled command matches {query:?} (matching domains are hidden; pass --all to include them)"
+        ));
+    } else if sure && hits.first().is_some_and(|hit| hit.coverage < 0.5) {
         lines.push("(no command matches most of these words; closest:)".to_owned());
     }
     lines.extend(shown.into_iter().map(hit_line));

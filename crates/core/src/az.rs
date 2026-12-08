@@ -55,11 +55,11 @@ impl Ctx {
         fresh: bool,
         mint: impl FnOnce(Instant) -> Result<Secret>,
     ) -> Result<Secret> {
-        if let Some(refused) = locked(&self.az_refused).clone() {
-            return Err(refused.into());
-        }
         if !fresh && let Some(held) = locked(&self.tokens).get(resource) {
             return Ok(held.clone());
+        }
+        if let Some(refused) = locked(&self.az_refused).clone() {
+            return Err(refused.into());
         }
         let lock = Arc::clone(
             locked(&self.minting)
@@ -67,9 +67,12 @@ impl Ctx {
                 .or_default(),
         );
         let _minting = locked(&lock);
-        // Another worker may have minted it while this one waited.
+        // Another worker may have minted or failed globally while this one waited.
         if !fresh && let Some(held) = locked(&self.tokens).get(resource) {
             return Ok(held.clone());
+        }
+        if let Some(refused) = locked(&self.az_refused).clone() {
+            return Err(refused.into());
         }
         let file = self.runtime_dir.as_ref().map(|dir| dir.join("tokens.json"));
         let (config_dir, stamp) = self.az_profile();
@@ -90,8 +93,13 @@ impl Ctx {
         }
         let deadline = self.deadline().min(Instant::now() + AZ_CAP);
         let minted = mint(deadline).inspect_err(|error| {
+            // Only remember a global refusal (`az` missing or signed out),
+            // never a per-resource CA/audience failure after another audience
+            // already succeeded.
             if let Some(failure) = error.downcast_ref::<Failure>()
                 && failure.exit == Exit::Setup
+                && locked(&self.tokens).is_empty()
+                && !is_per_resource(&failure.message)
             {
                 *locked(&self.az_refused) = Some(failure.clone());
             }
@@ -172,6 +180,20 @@ fn expires(token: &str) -> Option<u64> {
 
 /// One `az account get-access-token`, killed at `deadline`. `command` is `az`
 /// itself, or a stand-in for it in a test.
+/// Errors specific to one resource/audience (consent, invalid resource, CA
+/// policy on one API) rather than `az` being missing or signed out globally.
+fn is_per_resource(message: &str) -> bool {
+    [
+        "AADSTS65001",
+        "AADSTS50001",
+        "AADSTS53003",
+        "invalid_resource",
+        "invalid_scope",
+    ]
+    .iter()
+    .any(|code| message.contains(code))
+}
+
 fn mint(mut command: Command, resource: &str, deadline: Instant) -> Result<Secret> {
     command.args([
         "account",

@@ -492,10 +492,15 @@ thread_local! {
 /// kubelogin on a device-code prompt) costs doctor `cap`, not `--timeout`.
 // ponytail: a thread the probe starts itself waits to the command's deadline.
 pub(crate) fn probing<T>(cap: Duration, probe: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            PROBE.with(|slot| slot.set(None));
+        }
+    }
     PROBE.with(|slot| slot.set(Some(cap)));
-    let result = probe();
-    PROBE.with(|slot| slot.set(None));
-    result
+    let _clear = Clear;
+    probe()
 }
 
 /// `line` with `flag` added where it is still a flag: before any `--`.

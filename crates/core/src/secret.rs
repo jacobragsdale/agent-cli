@@ -144,9 +144,6 @@ pub fn redact_value(value: Value) -> Value {
 /// True for a header or field name whose value is a credential: anything
 /// named like a password, secret, token, authorization or cookie, and every
 /// `*-key` or `*_key` (`DD-API-KEY`, `DD-APPLICATION-KEY`, `api_key`).
-// ponytail: dd's key headers are masked by name, sent with
-// `Request::header` after its host check; http's go through
-// `Request::secret_header`. Move dd to it when its client is next changed.
 #[must_use]
 pub fn sensitive_key(name: &str) -> bool {
     let name = name.to_ascii_lowercase();

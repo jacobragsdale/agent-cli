@@ -98,7 +98,7 @@ pub fn run_until(mut command: Command, deadline: Instant) -> Result<Output> {
     let out_text = stdout.recv_timeout(LINGER).ok();
     let err_text = stderr.recv_timeout(LINGER).ok();
     // The cut pipe can end the child (SIGPIPE) before the loop saw it.
-    if over.load(Ordering::Relaxed) {
+    if over.load(Ordering::Acquire) {
         kill_group(child.id());
         return Err(too_much(&program));
     }
@@ -111,10 +111,15 @@ pub fn run_until(mut command: Command, deadline: Instant) -> Result<Output> {
         pipe.recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap_or_default()
     };
+    let stdout = out_text.unwrap_or_else(|| rest(&stdout));
+    let stderr = err_text.unwrap_or_else(|| rest(&stderr));
+    if over.load(Ordering::Acquire) {
+        return Err(too_much(&program));
+    }
     Ok(Output {
         status,
-        stdout: out_text.unwrap_or_else(|| rest(&stdout)),
-        stderr: err_text.unwrap_or_else(|| rest(&stderr)),
+        stdout,
+        stderr,
     })
 }
 
@@ -194,8 +199,8 @@ fn drain(pipe: Option<impl Read + Send + 'static>, over: &Arc<AtomicBool>) -> Re
             let _ = pipe.take(PIPE_LIMIT as u64 + 1).read_to_end(&mut bytes);
         }
         if bytes.len() > PIPE_LIMIT {
-            over.store(true, Ordering::Relaxed);
-            bytes.truncate(PIPE_LIMIT);
+            over.store(true, Ordering::Release);
+            return;
         }
         let _ = done.send(String::from_utf8_lossy(&bytes).into_owned());
     });

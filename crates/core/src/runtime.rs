@@ -48,29 +48,47 @@ pub(crate) fn default_dir() -> Option<PathBuf> {
         .find(|dir| private(dir, uid))
 }
 
-/// This process's user, from `/proc/self` (no `libc`: unsafe is forbidden).
-fn uid() -> Option<u32> {
+/// This process's user, from `/proc/self` (or a private temp directory on
+/// non-Linux Unix, so no `libc` / `unsafe` is needed).
+pub(crate) fn uid() -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
+        use std::sync::OnceLock;
+        static UID: OnceLock<Option<u32>> = OnceLock::new();
+        *UID.get_or_init(|| {
+            std::fs::metadata("/proc/self")
+                .ok()
+                .map(|meta| meta.uid())
+                .or_else(|| {
+                    let probe = tempfile::tempdir().ok()?;
+                    std::fs::symlink_metadata(probe.path())
+                        .ok()
+                        .map(|meta| meta.uid())
+                })
+        })
     }
     #[cfg(not(unix))]
     None
 }
 
-/// `dir` exists and is `uid`'s (any owner where the user is unknown).
+/// `dir` exists as a real directory (not a symlink) owned by `uid`. Fails
+/// closed on Unix if `uid` is unknown.
 fn owned(dir: &Path, uid: Option<u32>) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(dir)
-            .is_ok_and(|meta| meta.is_dir() && uid.is_none_or(|uid| meta.uid() == uid))
+        let Some(uid) = uid else {
+            return false;
+        };
+        std::fs::symlink_metadata(dir)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == uid)
     }
     #[cfg(not(unix))]
     {
         let _ = uid;
-        dir.is_dir()
+        std::fs::symlink_metadata(dir)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
     }
 }
 
@@ -91,18 +109,39 @@ fn in_ram(dir: &Path) -> bool {
         .is_some_and(|(_, kind)| matches!(kind, "tmpfs" | "ramfs"))
 }
 
-/// Makes `dir` (0700) and says whether it is this user's alone.
-fn private(dir: &Path, uid: Option<u32>) -> bool {
-    if std::fs::create_dir_all(dir).is_err() || !owned(dir, uid) {
-        return false;
-    }
+/// Makes `dir` (atomically 0700 on Unix) and says whether it is a real
+/// directory (never a symlink) owned solely by `uid` with mode 0700.
+pub(crate) fn private(dir: &Path, uid: Option<u32>) -> bool {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_ok()
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if std::fs::symlink_metadata(dir)
+            .is_ok_and(|meta| meta.file_type().is_symlink() || !meta.is_dir())
+        {
+            return false;
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if builder.create(dir).is_err() || !owned(dir, uid) {
+            return false;
+        }
+        if std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return false;
+        }
+        std::fs::symlink_metadata(dir).is_ok_and(|meta| {
+            !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && uid.is_some_and(|u| {
+                    use std::os::unix::fs::MetadataExt;
+                    meta.uid() == u
+                })
+                && (meta.permissions().mode() & 0o777) == 0o700
+        })
     }
     #[cfg(not(unix))]
-    true
+    {
+        std::fs::create_dir_all(dir).is_ok() && owned(dir, uid)
+    }
 }
 
 /// One read-modify-write of a runtime file at a time in this process, so
@@ -257,6 +296,10 @@ mod tests {
             let mode = std::fs::metadata(&made).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o700);
             assert!(!owned(&made, uid().map(|uid| uid + 1)));
+            // A symlink pointing at our own directory must still be rejected.
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&made, &link).unwrap();
+            assert!(!private(&link, uid()));
         }
     }
 

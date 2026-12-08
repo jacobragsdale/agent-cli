@@ -210,10 +210,19 @@ pub(crate) fn move_off_disk(old: &Path, new: &Path) {
     if !old.is_file() || old == new {
         return;
     }
-    if !new.exists() {
-        let _ = store(new, &load(old));
+    let _keeping = locked(&KEEPING);
+    if !old.is_file() {
+        return;
     }
-    let _ = std::fs::remove_file(old);
+    let ready = if new.exists() {
+        true
+    } else {
+        let table = load(old);
+        table.is_empty() || store(new, &table).is_ok()
+    };
+    if ready {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 /// `secrets.toml` as a table; a missing or broken file is empty, since

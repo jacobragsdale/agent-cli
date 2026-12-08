@@ -239,7 +239,7 @@ fn guard_list(
     tty: bool,
 ) -> Result<()> {
     // The answer is worth more than the copy: print it cut either way.
-    let saved = crate::spill::save(spill, text, ".json")
+    let saved = crate::spill::save_json(spill, value)
         .unwrap_or_else(|error| format!("not saved ({error:#})"));
     let found = biggest_list(value, &[]).filter(|(_, items)| !items.is_empty());
     let Some((at, items)) = found else {
@@ -693,11 +693,16 @@ mod tests {
 
     #[test]
     fn a_terminal_is_guarded_like_a_pipe_and_still_pretty() {
+        let dir = tempfile::tempdir().unwrap();
         let items: Vec<Value> = (0..3000).map(|i| json!({"id": i})).collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
+        let globals = Globals {
+            spill: Some(dir.path().to_path_buf()),
+            ..Globals::default()
+        };
         emit(
             json!({"value": items}),
-            &Globals::default(),
+            &globals,
             false,
             &mut out,
             &mut err,
@@ -712,7 +717,7 @@ mod tests {
         let shown: Value = serde_json::from_str(&out).unwrap();
         assert!(shown["value"].as_array().unwrap().len() < 3000);
         assert!(err.starts_with("[truncated value: showing"), "{err}");
-        std::fs::remove_file(saved_path(&err)).unwrap();
+        assert!(Path::new(&saved_path(&err)).is_file());
     }
 
     #[test]

@@ -52,11 +52,21 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
         } else {
             scope.namespaces.iter().cloned().map(Some).collect()
         };
-        namespaces.into_iter().map(|namespace| {
+        let mut timed_out = false;
+        let mut out = Vec::with_capacity(namespaces.len());
+        for namespace in namespaces {
             let check = match &namespace {
                 Some(namespace) => format!("scope {}/{namespace}", scope.name),
                 None => format!("scope {}", scope.name),
             };
+            if timed_out {
+                out.push(Check::failed(
+                    check,
+                    format!("skipped: {} already timed out", scope.context()),
+                    "agent-cli aks cluster connect NAME converts the kubeconfig to the az login",
+                ));
+                continue;
+            }
             let target = Target {
                 scope: scope.name.clone(),
                 context: scope.context().to_owned(),
@@ -64,26 +74,32 @@ pub(crate) fn doctor(ctx: &Ctx) -> Vec<Check> {
                 cluster_scoped: false,
             };
             if ctx.remaining().is_err() {
-                return Check::failed(check, "not checked: --timeout ran out", "agent-cli doctor k8s --timeout 120");
+                out.push(Check::failed(check, "not checked: --timeout ran out", "agent-cli doctor k8s --timeout 120"));
+                continue;
             }
             let started = std::time::Instant::now();
             match target.read(ctx, &["get", "pods", "-o", "name"]) {
-                Ok(_) => Check::ok(check, format!("{} answered in {} ms", target.context, started.elapsed().as_millis())),
+                Ok(_) => out.push(Check::ok(check, format!("{} answered in {} ms", target.context, started.elapsed().as_millis()))),
                 Err(error) => {
                     let said = format!("{error:#}");
                     if said.contains("Forbidden") {
-                        return Check::failed(check, said, "RBAC: this login may not list pods here; ask for a role, or narrow the scope's namespaces").denied();
+                        out.push(Check::failed(check, said, "RBAC: this login may not list pods here; ask for a role, or narrow the scope's namespaces").denied());
+                        continue;
                     }
                     let silent = error.downcast_ref::<Failure>().is_some_and(|failure| failure.exit == Exit::TimedOut);
+                    if silent {
+                        timed_out = true;
+                    }
                     let hint = if silent {
                         "kubectl gave no answer: kubelogin may be waiting on a device-code sign-in. agent-cli aks cluster connect NAME converts the kubeconfig to the az login"
                     } else {
                         "agent-cli aks cluster connect NAME refreshes the kubeconfig"
                     };
-                    Check::failed(check, said, hint)
+                    out.push(Check::failed(check, said, hint));
                 }
             }
-        })
+        }
+        out
     }))
     .collect()
 }
