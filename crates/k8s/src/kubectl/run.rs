@@ -1,5 +1,5 @@
 use agent_cli_core::{Ctx, Exit, Failure, command, redact};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::raw::{self, Raw};
@@ -32,12 +32,20 @@ fn kubectl_run(ctx: &Ctx, args: KubectlRunArgs) -> Result<Value> {
     let raw = raw::read(&args.args)?;
     ctx.usage_detail(format!("kubectl {}", raw.verb));
     let reveal = ctx.globals().reveal;
-    if raw.template() && raw.may_hold_secrets && !reveal && raw.effect.is_some() {
+    if raw.template() && raw.may_hold_secrets && !reveal {
         return Err(Failure::usage(format!(
-            "kubectl {} -o {} could print a Secret's values; use -o json (values masked) or --reveal",
+            "kubectl {} -o {} could print or transform a Secret's values; use -o json (values masked) or --reveal",
             raw.verb,
             raw.output.as_deref().unwrap_or_default()
         ))
+        .hint("agent-cli k8s secret get NAME KEY --reveal")
+        .into());
+    }
+    if raw.verb == "describe" && raw.may_hold_secrets && !reveal {
+        return Err(Failure::usage(
+            "kubectl describe on a Secret can print last-applied-configuration holding its values; use -o json (values masked) or --reveal",
+        )
+        .hint("agent-cli k8s secret get NAME KEY --reveal")
         .into());
     }
     let place = place(ctx, &args.at)?;
@@ -68,41 +76,44 @@ fn kubectl_run(ctx: &Ctx, args: KubectlRunArgs) -> Result<Value> {
         .into());
     }
     let stderr = output.stderr.trim().to_owned();
+    let stderr = if reveal { stderr } else { redact(&stderr) };
     let stdout = finished(output)?;
-    if raw.json()
-        && let Ok(mut value) = serde_json::from_str::<Value>(&stdout)
-    {
-        let mut taken = Taken::default();
-        scrub::json(&mut value, !reveal, !args.full, &mut taken);
-        if taken.secrets > 0 {
-            ctx.note(format!(
-                "[values of {} Secret(s) masked; --reveal prints them]",
-                taken.secrets
-            ));
+    if raw.json() || raw.raw_api {
+        let docs: Result<Vec<Value>, _> = serde_json::Deserializer::from_str(&stdout)
+            .into_iter::<Value>()
+            .collect();
+        match docs {
+            Ok(mut docs) if !docs.is_empty() => {
+                let mut taken = Taken::default();
+                for doc in &mut docs {
+                    scrub::json(doc, !reveal, !args.full, &mut taken);
+                }
+                if taken.secrets > 0 {
+                    ctx.note(format!(
+                        "[values of {} Secret(s) masked; --reveal prints them]",
+                        taken.secrets
+                    ));
+                }
+                if taken.managed_fields > 0 {
+                    ctx.note("[managedFields trimmed; --full keeps them]");
+                }
+                return Ok(if docs.len() == 1 {
+                    docs.into_iter().next().unwrap_or(Value::Null)
+                } else {
+                    Value::Array(docs)
+                });
+            }
+            _ if raw.may_hold_secrets && !reveal => {
+                return Err(Failure::usage(
+                    "kubectl's output could not be parsed as JSON to mask Secrets; pass --reveal if you intend to inspect raw output",
+                )
+                .hint("agent-cli k8s secret get NAME KEY --reveal")
+                .into());
+            }
+            _ => {}
         }
-        if taken.managed_fields > 0 {
-            ctx.note("[managedFields trimmed; --full keeps them]");
-        }
-        return Ok(value);
     }
-    let mut text = stdout;
-    if raw.template() && raw.may_hold_secrets && !reveal {
-        let read = finished(ctx.read(command(&raw.as_json()))?)?;
-        let read: Value = serde_json::from_str(&read)
-            .context("kubectl's JSON read of the same objects was not JSON")?;
-        let mut values = Vec::new();
-        scrub::secret_values(&read, raw.decodes(), &mut values);
-        let (masked, count) = scrub::text(&text, values)?;
-        if count > 0 {
-            ctx.note(format!(
-                "[{count} Secret value(s) masked; --reveal prints them]"
-            ));
-        }
-        text = masked;
-    }
-    if !reveal {
-        text = redact(&text);
-    }
+    let text = if reveal { stdout } else { redact(&stdout) };
     Ok(json!({"text": text, "stderr": stderr}))
 }
 
@@ -155,7 +166,12 @@ fn with_scopes(ctx: &Ctx, error: anyhow::Error) -> anyhow::Error {
                         [] => "any namespace".to_owned(),
                         listed => listed.join(","),
                     };
-                    format!("{} ({}, {namespaces})", scope.name, scope.context())
+                    let policy = scope.policy().ok().flatten().map_or("allow", |p| p.word());
+                    format!(
+                        "{} ({}, {namespaces}, {policy})",
+                        scope.name,
+                        scope.context()
+                    )
                 })
                 .collect();
             failure
@@ -381,7 +397,7 @@ mod tests {
         ]);
         assert_eq!(outcome.code, 2, "{outcome:?}");
         assert!(
-            outcome.stderr.contains("prod (aks-prod, prod)"),
+            outcome.stderr.contains("prod (aks-prod, prod, allow)"),
             "{}",
             outcome.stderr
         );

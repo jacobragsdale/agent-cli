@@ -103,9 +103,19 @@ fn rest_run(ctx: &Ctx, args: RestRunArgs) -> Result<Value> {
                 Failure::usage("--reads marks a POST; other methods say what they do").into(),
             );
         }
-        // As http's --reads: only allow trusts a POST's word that it reads.
+        // As http's --reads: only allow trusts a POST's word that it reads,
+        // and --reads can never downgrade Reveal (listKeys) or Destructive
+        // (regenerateKey, purge, restart).
         match ctx.policy()? {
-            Policy::Allow => class = Class::Read,
+            Policy::Allow => {
+                if class == Class::Change(agent_cli_core::Effect::Write) {
+                    class = if super::looks_revealing(&url) {
+                        Class::Reveal
+                    } else {
+                        Class::Read
+                    };
+                }
+            }
             Policy::Confirm => ctx.note(
                 "[--reads is not trusted where policy is confirm; the POST waits for --confirm-prod]",
             ),
@@ -121,10 +131,12 @@ fn rest_run(ctx: &Ctx, args: RestRunArgs) -> Result<Value> {
     let globals = ctx.globals();
     if class == Class::Reveal && !globals.reveal && globals.output.is_none() {
         return Err(Failure::usage(format!(
-            "POST {url} answers with a key or credential, and whatever it prints lands in your transcript"
+            "{} {url} answers with a secret, key or credential, and whatever it prints lands in your transcript",
+            method.wire()
         ))
         .hint(format!(
-            "agent-cli arm rest run POST {} --reveal  (or --output FILE to save it to a 0600 file)",
+            "agent-cli arm rest run {} {} --reveal  (or --output FILE to save it to a 0600 file)",
+            method.wire(),
             args.target.trim()
         ))
         .into());
@@ -164,7 +176,7 @@ fn rest_run(ctx: &Ctx, args: RestRunArgs) -> Result<Value> {
         {
             held.extend(more.iter().cloned());
         }
-        next = next_link(&page);
+        next = next_link(&page).filter(|another| another != &link);
     }
     if let Some(held) = value["value"].as_array_mut() {
         let total = held.len();
@@ -182,7 +194,7 @@ fn rest_run(ctx: &Ctx, args: RestRunArgs) -> Result<Value> {
         object.remove("nextLink");
         object.remove("@odata.nextLink");
     }
-    if next.is_some() {
+    if next.is_some() && !args.paginate {
         ctx.note("[more on the next page; --paginate follows it]");
     }
     // A revealed answer is what was asked for; anything else is masked:
@@ -487,5 +499,53 @@ mod tests {
             sent[0].authorization.as_deref(),
             Some("Bearer token@https://vault.azure.net")
         );
+
+        // Reading a Key Vault secret's value requires --reveal.
+        let (outcome, transport) = azure(
+            &[crate::ARM],
+            &[
+                "arm",
+                "rest",
+                "run",
+                "GET",
+                "https://kv-contoso.vault.azure.net/secrets/db-password",
+            ],
+            vec![],
+        );
+        assert_eq!(outcome.code, 2, "{outcome:?}");
+        assert!(outcome.stderr.contains("--reveal"), "{}", outcome.stderr);
+        assert!(transport.sent().is_empty());
+
+        // --reads can never downgrade Reveal (listKeys) or Destructive (regenerateKey).
+        for argv in [
+            vec![
+                "arm",
+                "rest",
+                "run",
+                "POST",
+                &format!(
+                    "/subscriptions/{SUB}/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/s/listKeys/"
+                ),
+                "--api-version",
+                "2023-05-01",
+                "--reads",
+            ],
+            vec![
+                "arm",
+                "rest",
+                "run",
+                "POST",
+                &format!(
+                    "/subscriptions/{SUB}/resourceGroups/rg/providers/Microsoft.Storage/storageAccounts/s/regenerateKey"
+                ),
+                "--api-version",
+                "2023-05-01",
+                "--reads",
+            ],
+        ] {
+            let (outcome, transport) = azure(&[crate::ARM], &argv, vec![]);
+            assert_eq!(outcome.code, 2, "{argv:?}: {outcome:?}");
+            assert!(transport.sent().is_empty(), "{argv:?}");
+        }
     }
 }

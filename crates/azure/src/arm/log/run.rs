@@ -57,12 +57,14 @@ fn log_run(ctx: &Ctx, args: LogRunArgs) -> Result<Vec<Value>> {
         .auth(&mint)
         .any_status();
     let answer = ctx.read(request)?;
-    if answer.status >= 400 {
+    if !(200..300).contains(&answer.status) {
         let words = said(&answer.body);
         let failure = match answer.status {
             400 => Failure::usage(format!("{name} refused the query: {words}")).hint(format!(
                 "its tables: agent-cli arm log run 'search * | distinct $table' --workspace {workspace}"
             )),
+            401 | 407 => Failure::setup(format!("{name} refused sign-in ({}): {words}", answer.status))
+                .hint("agent-cli doctor arm"),
             404 => Failure::not_found(format!("no workspace {workspace}: {words}"))
                 .hint("agent-cli arm workspace list --fields id,name,workspace_id"),
             status => Failure::new(Exit::Failed, format!("{name} answered {status}: {words}"))

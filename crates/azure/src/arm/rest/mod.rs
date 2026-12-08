@@ -271,7 +271,8 @@ pub(crate) fn with_version(
                 .trim_start_matches("https://management.azure.com")
                 .split(['?', '#'])
                 .next()
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .trim_end_matches('/');
             let typed = match method {
                 Method::Post => path.rsplit_once('/').map_or(path, |(head, _)| head),
                 _ => path,
@@ -315,6 +316,8 @@ const REVEALING: &[&str] = &[
     "secret",
     "connectionstring",
     "sas",
+    "sharedaccesssignature",
+    "kubeconfig",
     "password",
     "token",
     "appsettings",
@@ -337,14 +340,55 @@ const DESTRUCTIVE: &[&str] = &[
     "reimage",
 ];
 
+/// True when the URL's final action (or its parent, for `…/appsettings/list`)
+/// names a key, credential, secret or kubeconfig.
+pub(crate) fn looks_revealing(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let mut segments = path.rsplit('/').map(str::to_ascii_lowercase);
+    let action = segments.next().unwrap_or_default();
+    let parent = segments.next().unwrap_or_default();
+    REVEALING
+        .iter()
+        .any(|word| action.contains(word) || parent.contains(word))
+}
+
+/// True for a Key Vault `GET /secrets/<name>` or `/secrets/<name>/<version>`
+/// (not `/secrets` list or `/secrets/<name>/versions`), which answers with the
+/// secret's plaintext `value`.
+fn kv_secret_value(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/').map(|(_, p)| p))
+        .unwrap_or_default()
+        .trim_matches('/');
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    matches!(parts.as_slice(), [s, _] if s.eq_ignore_ascii_case("secrets"))
+        || matches!(
+            parts.as_slice(),
+            [s, _, ver] if s.eq_ignore_ascii_case("secrets") && !ver.eq_ignore_ascii_case("versions")
+        )
+}
+
 pub(crate) fn classify(method: Method, plane: Plane, url: &str) -> Class {
     match method {
+        Method::Get if plane == Plane::Kv && kv_secret_value(url) => Class::Reveal,
         Method::Get | Method::Head | Method::Options | Method::Query => Class::Read,
         Method::Delete => Class::Change(Effect::Destructive),
         Method::Put | Method::Patch => Class::Change(Effect::Write),
         Method::Post if plane != Plane::Arm => Class::Change(Effect::Write),
         Method::Post => {
-            let path = url.split(['?', '#']).next().unwrap_or_default();
+            let path = url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default()
+                .trim_end_matches('/');
             let mut segments = path.rsplit('/').map(str::to_ascii_lowercase);
             let action = segments.next().unwrap_or_default();
             let parent = segments.next().unwrap_or_default();

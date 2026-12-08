@@ -76,6 +76,7 @@ const REFUSED: &[(&str, &str)] = &[
 const ESCAPES: &[&str] = &[
     "--context",
     "--kubeconfig",
+    "--kuberc",
     "--cluster",
     "--server",
     "-s",
@@ -83,6 +84,10 @@ const ESCAPES: &[&str] = &[
     "--token",
     "--username",
     "--password",
+    "--as",
+    "--as-group",
+    "--as-uid",
+    "--as-user-extra",
     "--certificate-authority",
     "--client-certificate",
     "--client-key",
@@ -90,13 +95,26 @@ const ESCAPES: &[&str] = &[
     "--insecure-skip-tls-verify",
 ];
 
+/// Flags permitted before the kubectl verb (or between `rollout`/`auth` and
+/// its subcommand): anything else must come after the verb so an unknown
+/// valued flag can never smuggle a fake verb like `--cache-dir get delete ...`.
+const PRE_VERB: &[&str] = &[
+    "-n",
+    "--namespace",
+    "-A",
+    "--all-namespaces",
+    "-v",
+    "--v",
+    "-o",
+    "--output",
+    "--request-timeout",
+    "--dry-run",
+];
+
 /// Flags whose value is the next word, so the verb is not mistaken for it.
 const VALUED: &[&str] = &[
     "-n",
     "--namespace",
-    "--as",
-    "--as-group",
-    "--as-uid",
     "--request-timeout",
     "-v",
     "--v",
@@ -111,6 +129,8 @@ const VALUED: &[&str] = &[
     "--filename",
     "-k",
     "--kustomize",
+    "--raw",
+    "--dry-run",
     "--tail",
     "--since",
     "--type",
@@ -153,8 +173,10 @@ pub(crate) struct Raw {
     pub(crate) output: Option<String>,
     /// As they will go: `-o yaml` asks for JSON, which agent-cli prints.
     pub(crate) args: Vec<String>,
-    /// A word names secrets, `all`, or a file whose kinds are unknown.
+    /// A word names secrets, `all`, `--raw`, or a file whose kinds are unknown.
     pub(crate) may_hold_secrets: bool,
+    /// `kubectl get --raw /path`: hits the API server raw and always returns JSON.
+    pub(crate) raw_api: bool,
 }
 
 impl Raw {
@@ -162,36 +184,10 @@ impl Raw {
         self.output.as_deref() == Some("json")
     }
 
-    /// A go-template can `base64decode` what it prints.
-    pub(crate) fn decodes(&self) -> bool {
-        self.output
-            .as_deref()
-            .is_some_and(|format| format.contains("template"))
-    }
-
     pub(crate) fn template(&self) -> bool {
         self.output
             .as_deref()
             .is_some_and(|format| TEMPLATES.contains(&format))
-    }
-
-    /// The same arguments asking for JSON: what a template's answer is
-    /// checked against.
-    pub(crate) fn as_json(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(self.args.len());
-        let mut words = self.args.iter();
-        while let Some(word) = words.next() {
-            match flag_value(word, &["-o", "--output"]) {
-                Some(value) => {
-                    if value.is_none() {
-                        words.next();
-                    }
-                    out.extend(["-o".to_owned(), "json".to_owned()]);
-                }
-                None => out.push(word.clone()),
-            }
-        }
-        out
     }
 }
 
@@ -239,14 +235,26 @@ pub(crate) fn read(args: &[String]) -> Result<Raw> {
     let mut forced = false;
     let mut pruned = false;
     let mut files = false;
+    let mut raw_api = false;
     let mut out_args: Vec<String> = Vec::with_capacity(args.len());
     let mut flags: Vec<&str> = Vec::new();
     let mut words = own.iter();
     while let Some(word) = words.next() {
         let name = word.split('=').next().unwrap_or_default();
-        if ESCAPES.contains(&name) {
+        if flag_value(word, ESCAPES).is_some() {
             return Err(usage(format!(
-                "{name} would leave the scope: --cluster picks the cluster, and its context and policy come with it"
+                "{name} would leave the scope or identity: --cluster picks the cluster, and its context and policy come with it"
+            )));
+        }
+        let before_verb = positional.is_empty()
+            || (positional.len() == 1 && matches!(positional[0], "rollout" | "auth"));
+        if word.starts_with('-')
+            && before_verb
+            && flag_value(word, PRE_VERB).is_none()
+            && !is_short_bundle_of(word, &['A'])
+        {
+            return Err(usage(format!(
+                "put {name} after the kubectl verb (only -n/-A/-v/-o/--dry-run/--request-timeout may come before it)"
             )));
         }
         if let Some(value) = flag_value(word, &["-n", "--namespace"]) {
@@ -280,12 +288,45 @@ pub(crate) fn read(args: &[String]) -> Result<Raw> {
             });
             continue;
         }
+        if let Some(value) = flag_value(word, &["--dry-run"]) {
+            let value = match value {
+                Some(value) => value,
+                None => words.next().cloned().unwrap_or_default(),
+            };
+            dry_run = matches!(value.as_str(), "client" | "server");
+            out_args.push(format!("--dry-run={value}"));
+            continue;
+        }
+        if let Some(value) = flag_value(word, &["--raw"]) {
+            let value = match value {
+                Some(value) => value,
+                None => words.next().cloned().unwrap_or_default(),
+            };
+            raw_api = true;
+            out_args.push("--raw".to_owned());
+            out_args.push(value);
+            continue;
+        }
+        if positional.first().copied() != Some("logs")
+            && let Some(value) = flag_value(word, &["-f", "--filename", "-k", "--kustomize"])
+        {
+            files = true;
+            flags.push(name);
+            out_args.push(word.clone());
+            if value.is_none()
+                && let Some(next) = words.next()
+            {
+                out_args.push(next.clone());
+            }
+            continue;
+        }
+        if name == "-A" || name == "--all-namespaces" || short_has(word, 'A') {
+            all_namespaces = !word.ends_with("=false");
+        }
         match name {
-            "-A" | "--all-namespaces" => all_namespaces = !word.ends_with("=false"),
-            "--dry-run" => dry_run = !matches!(word.as_str(), "--dry-run=none"),
             "--force" => forced = !word.ends_with("=false"),
             "--prune" => pruned = !word.ends_with("=false"),
-            "-f" | "--filename" | "-k" | "--kustomize" | "-R" => files = true,
+            "-R" => files = true,
             _ => {}
         }
         out_args.push(word.clone());
@@ -343,9 +384,10 @@ pub(crate) fn read(args: &[String]) -> Result<Raw> {
         first.to_owned()
     };
     refuse_waiting(first, &flags)?;
-    // kubectl's own --dry-run sends nothing that stays.
+    // kubectl's own --dry-run=client|server sends nothing that stays.
     let effect = effect.filter(|_| !dry_run);
     let may_hold_secrets = files
+        || raw_api
         || positional[1..].iter().any(|word| {
             word.split([',', '/']).any(|part| {
                 let part = part.to_ascii_lowercase();
@@ -365,19 +407,43 @@ pub(crate) fn read(args: &[String]) -> Result<Raw> {
         output,
         args: out_args,
         may_hold_secrets,
+        raw_api,
     })
+}
+
+/// True when `word` is a single-dash short-flag cluster (`-Aw`, `-itc`) that
+/// contains `letter` (and is not `--long`).
+fn short_has(word: &str, letter: char) -> bool {
+    let Some(rest) = word.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.starts_with('-')
+        && !rest.contains('=')
+        && rest.chars().all(|c| c.is_ascii_alphabetic())
+        && rest.contains(letter)
+}
+
+fn is_short_bundle_of(word: &str, allowed: &[char]) -> bool {
+    let Some(rest) = word.strip_prefix('-') else {
+        return false;
+    };
+    !rest.is_empty() && !rest.starts_with('-') && rest.chars().all(|c| allowed.contains(&c))
 }
 
 /// A follow, a watch or a terminal would hold the command until its
 /// deadline kills it, with nothing printed.
 fn refuse_waiting(verb: &str, flags: &[&str]) -> Result<()> {
-    let refused: &[&str] = match verb {
-        "logs" => &["-f", "--follow"],
-        "get" | "events" => &["-w", "--watch", "--watch-only"],
-        "exec" | "debug" | "run" => &["-i", "-t", "-it", "-ti", "--stdin", "--tty", "--attach"],
-        _ => &[],
+    let (longs, shorts): (&[&str], &[char]) = match verb {
+        "logs" => (&["--follow"], &['f']),
+        "get" | "events" => (&["--watch", "--watch-only"], &['w']),
+        "exec" | "debug" | "run" => (&["--stdin", "--tty", "--attach"], &['i', 't']),
+        _ => (&[], &[]),
     };
-    match flags.iter().find(|flag| refused.contains(flag)) {
+    let found = flags
+        .iter()
+        .find(|flag| longs.contains(flag) || shorts.iter().any(|letter| short_has(flag, *letter)));
+    match found {
         Some(flag) => Err(usage(format!(
             "kubectl {verb} {flag} waits for a person or streams until stopped; run it without {flag} (logs: --tail N)"
         ))),
@@ -424,6 +490,14 @@ mod tests {
             raw("apply -f x.yaml --dry-run=none").unwrap().effect,
             Some(Effect::Write)
         );
+        assert_eq!(
+            raw("apply -f x.yaml --dry-run none").unwrap().effect,
+            Some(Effect::Write)
+        );
+        assert_eq!(
+            raw("apply -f x.yaml --dry-run=").unwrap().effect,
+            Some(Effect::Write)
+        );
         assert_eq!(raw("-n web get pods").unwrap().verb, "get");
     }
 
@@ -432,11 +506,22 @@ mod tests {
         for line in [
             "get pods --context other",
             "--kubeconfig=/tmp/k get pods",
+            "--kuberc=/tmp/rc get pods",
             "get pods --server https://x",
+            "get pods -shttps://x",
             "get pods --token abc",
+            "get pods --as system:masters",
+            "get pods --as-group system:masters",
+            "get pods --as-uid 0",
+            "--cache-dir get delete pod api",
+            "rollout --cache-dir status restart deployment/api",
+            "auth --cache-dir can-i reconcile -f x.yaml",
             "logs api -f",
+            "logs api -fp",
             "get pods -w",
+            "get pods -Aw",
             "exec -it api -- sh",
+            "exec -itc api pod -- sh",
             "config view --raw",
             "port-forward svc/api 8080:80",
             "edit deployment api",
@@ -465,13 +550,13 @@ mod tests {
         );
         let read = raw("get secrets,configmaps --namespace=web -o jsonpath={.items}").unwrap();
         assert!(read.template() && read.may_hold_secrets);
-        assert_eq!(
-            read.as_json(),
-            ["get", "secrets,configmaps", "-n", "web", "-o", "json"]
-        );
         assert!(!raw("get pods -A").unwrap().may_hold_secrets);
         assert!(raw("get pods -A").unwrap().all_namespaces);
         assert!(raw("get -f x.yaml").unwrap().may_hold_secrets);
+        assert!(raw("get -fx.yaml").unwrap().may_hold_secrets);
+        assert!(raw("get -kdir").unwrap().may_hold_secrets);
+        let raw_api = raw("get --raw /api/v1/secrets").unwrap();
+        assert!(raw_api.raw_api && raw_api.may_hold_secrets);
         assert!(raw("get all").unwrap().may_hold_secrets);
     }
 }
