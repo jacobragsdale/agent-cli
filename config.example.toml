@@ -41,7 +41,10 @@
 # releases = "https://keeper.contoso.example/api/v1/repositories/agent-cli/download"
 #                                        # doctor reads {releases}/latest/VERSION
 #                                        # and says when a newer release is out
-# vault = "kv-contoso-dev"                # the Key Vault every KEY_kv = true reads
+# vault = "kv-agentcli-shared"           # the Key Vault every KEY_kv = true reads: one
+#                                        # for agent-cli's shared logins alone, not an
+#                                        # app's; `agent-cli init --vault NAME` starts
+#                                        # from it (and its agentcli-team-config secret)
 # proxy = "http://proxy.contoso.example:8080"  # every request's proxy; else HTTPS_PROXY,
 #                                        # HTTP_PROXY, ALL_PROXY (as curl reads them);
 #                                        # "none" for none. `agent-cli doctor` names it
@@ -64,7 +67,9 @@
 # code_project = "web"                   # repos, PRs, pipelines; default: project
 # team = ["web team", "mobile/apps"]     # or one; PROJECT/TEAM for another
 #                                        # project's; `--iteration @current` needs it
-# pat = "..."                            # or pat_env, pat_cmd, pat_kv
+# pat = "..."                            # or pat_env, pat_cmd, pat_kv; leave them
+#                                        # out to be yourself through az login (a
+#                                        # shared pat_kv makes everyone one account)
 # read_only = true                       # refuse every change in Azure DevOps
 
 # [confluence]
@@ -106,7 +111,8 @@
 
 # [[k8s.scope]]
 # One per cluster. `agent-cli aks cluster connect NAME` fetches the
-# credentials and prints this block. --cluster takes the name (or the
+# credentials and prints this block; `agent-cli init` runs it for each
+# context missing from the kubeconfig (the context is the AKS cluster's name). --cluster takes the name (or the
 # context) and --namespace one of the namespaces; each defaults when there is
 # only one.
 # name = "dev"
@@ -183,8 +189,10 @@
 #                                        # sid = "LEDGER1" for the instance's SID
 # disable_oob = false                    # oracle only; overrides [sql]'s
 # user = "app_reader"
-# password_env = "CONTOSO_DB_PASSWORD"   # one password shared by connections
-# password_kv = "kv-contoso-team/ledger-reader"  # or a team's, from Key Vault
+# password_env = "CONTOSO_DB_PASSWORD"   # one password shared by connections; or
+#                                        # instead (one of the two, never both) a
+#                                        # team's login from Key Vault:
+#                                        # password_kv = "kv-agentcli-shared/ledger-reader"
 #
 # Where an agent must not write, give it a login that can only read too:
 # SQL Server has no read-only session, so read_only there stops agent-cli
@@ -209,7 +217,9 @@
 #                                        # when left out
 #
 # [[redis.instance]]
-# name = "orders-prod"                   # Azure Cache with an access key
+# name = "orders-prod"                   # Azure Cache with an access key, which
+#                                        # can write and is everyone's: prefer
+#                                        # auth = "az" with a read-only access policy
 # host = "contoso-orders.redis.cache.windows.net"
 # port = 6380                            # default 6380 here, 10000 for
 #                                        # *.redis.azure.net, else 6379

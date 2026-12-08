@@ -11,7 +11,18 @@ your own names, and keep them out of anything you publish.
 
 ## 1. Install
 
-You need Rust 1.88 or later and a C compiler (the Oracle driver builds a small
+On a team that publishes agent-cli (`docs/how-to/roll-out-to-a-team.md`),
+the team's `install.sh` does all of this guide that is shared, then runs
+`agent-cli init`, which checks the network, signs `az` in, reads the team's
+logins from Key Vault, connects the AKS clusters and runs doctor, one row
+per step. Rerun it after fixing what its summary names:
+
+```sh
+agent-cli init
+agent-cli init --vault kv-agentcli-shared --install-agent-rules
+```
+
+To build it yourself instead, you need Rust 1.88 or later and a C compiler (the Oracle driver builds a small
 C library). On Ubuntu:
 
 ```sh
@@ -272,6 +283,14 @@ agent-cli doctor lake
 agent-cli doctor entra
 ```
 
+Anything without a command of its own is an `az rest` call held to Azure's
+hosts and to the policy, and Log Analytics answers KQL:
+
+```sh
+agent-cli arm rest run GET /subscriptions/{sub}/providers/Microsoft.Web/sites --paginate
+agent-cli arm log run "KubeEvents | where Reason == 'BackOff'" --since 6h
+```
+
 A failed `az login` check means the login expired: run `az login` again. A
 vault check that fails while the inventory passes means your account can see
 the vault but has no data-plane role on it.
@@ -336,7 +355,20 @@ namespaces = ["web", "jobs"]
 
 It runs `az aks get-credentials` (then `kubelogin convert-kubeconfig`), which
 changes your kubeconfig, so it is a write. k8s needs `kubectl`
-on `PATH`, and a cluster that uses Entra ID sign-in also needs `kubelogin`.
+on `PATH`, and a cluster that uses Entra ID sign-in also needs `kubelogin`
+(`az aks install-cli` installs both). Once the scopes are in the config,
+`agent-cli init` connects each one missing from the kubeconfig, and converts
+one whose kubelogin would stop to ask for a device code.
+
+A scope takes `policy` like any entry: `"allow"` for dev, `"confirm"` for
+prod. What the curated commands do not cover goes through kubectl itself,
+classified per call (a `get` reads, a `rollout restart` writes, a `delete`
+needs `--yes`) and held to the scope's policy, with Secrets masked:
+
+```sh
+agent-cli k8s kubectl run --cluster prod -- get pods -o wide
+agent-cli k8s kubectl run --cluster dev --dry-run -- rollout restart deployment/api
+```
 
 ```sh
 agent-cli doctor k8s
@@ -708,7 +740,8 @@ exits 3 and says so: run px or cntlm on this machine and point `proxy` at it.
 
 ## WSL
 
-On WSL 2 under Windows 11, six things go wrong that do not on Linux.
+On WSL 2 under Windows 11, seven things go wrong that do not on Linux.
+`agent-cli init` checks for the TLS and sign-in ones.
 
 **The corporate VPN breaks DNS.** Names resolve on Windows but not in WSL.
 Mirror Windows' networking: put this in `%UserProfile%\.wslconfig` on the
@@ -747,6 +780,15 @@ sudo cp company-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-certi
 
 A server with a self-signed certificate is trusted the same way, with its
 own certificate in place of the CA's.
+
+**`az` fails with CERTIFICATE_VERIFY_FAILED behind a TLS-intercepting
+proxy**, even with the CA in the system store: `az` is Python and trusts its
+own certificate bundle. Point it at the system's, in `~/.profile` and
+`~/.bashrc` (`~/.zshrc` for zsh), then open a new terminal:
+
+```sh
+export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+```
 
 **The corporate proxy is not used.** Windows' proxy settings do not reach
 WSL unless `.wslconfig` has `autoProxy=true` beside
@@ -789,7 +831,11 @@ slowest runs and those with the most requests.
 ```sh
 agent-cli doctor
 agent-cli config
+agent-cli init --skip-aks
 ```
+
+`init` runs doctor too, after the network, the sign-in and the config, with
+a summary of what to fix first.
 
 Every domain you set up should show only `"ok":true` rows. Search and the
 overview leave out the domains that are not set up here, and those whose
@@ -799,5 +845,7 @@ clears them); a search then ends with a note naming them, and
 `agent-cli search --all WORDS` searches every domain. Their commands still
 run. Then tell your
 agents the tool exists; one line in a global `CLAUDE.md` or `AGENTS.md` is
-enough: "agent-cli gives you Azure DevOps, Azure, Kubernetes, SQL, Airflow
-and Datadog; start with `agent-cli`."
+enough, and `agent-cli init --install-agent-rules` adds it to
+`~/.agents/AGENTS.md` (and pi's and OpenCode's rules) once: "agent-cli is
+installed: it reaches the team's work services; run `agent-cli` to see what
+is configured, then `agent-cli search WORDS`."

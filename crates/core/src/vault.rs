@@ -334,7 +334,7 @@ pub(crate) fn pull(ctx: &Ctx, out: &mut dyn Write, err: &mut dyn Write, tty: boo
 
 /// Every `*_kv` key in the merged file: (section, where in it, the key,
 /// `VAULT/SECRET`). Entries of a named list are found by their name.
-fn kv_keys(config: &Config) -> Vec<(String, String, String, String)> {
+pub(crate) fn kv_keys(config: &Config) -> Vec<(String, String, String, String)> {
     fn walk(
         value: &Value,
         section: &str,

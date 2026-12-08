@@ -30,7 +30,7 @@ pub const VERBS: &[&str] = &[
 ];
 
 /// Words core owns; no domain may take one.
-pub const BUILTINS: &[&str] = &["search", "doctor", "config", "usage", "help"];
+pub const BUILTINS: &[&str] = &["search", "doctor", "config", "init", "usage", "help"];
 
 /// Flags core strips from anywhere on the line; no command may declare one.
 pub const GLOBAL_FLAGS: &[&str] = &[
@@ -561,6 +561,11 @@ pub(crate) fn printed_command_problem(domains: &[Domain], line: &str) -> Option<
         Err(failure) => return Some(failure.message),
     };
     let first = words.first()?;
+    if first == "init" {
+        return crate::init::parse(&words[1..])
+            .err()
+            .map(|failure| failure.message);
+    }
     if BUILTINS.contains(&first.as_str()) {
         return None;
     }

@@ -22,6 +22,7 @@ mod handshake;
 mod hidden;
 mod http;
 mod https;
+mod init;
 mod layers;
 mod leaf;
 mod long_text;

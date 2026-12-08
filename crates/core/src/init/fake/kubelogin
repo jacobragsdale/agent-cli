@@ -1,0 +1,6 @@
+#!/bin/sh
+# A kubelogin for init's tests: converts nothing, and says what it was asked.
+echo "kubelogin $*" >> "$HOME/calls.log"
+[ "$1" = "convert-kubeconfig" ] && exit 0
+echo "error: the fake kubelogin does not know: $*" >&2
+exit 2

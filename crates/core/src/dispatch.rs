@@ -19,7 +19,7 @@ use crate::config;
 use crate::ctx::{Ctx, Globals, Meter, Setup};
 use crate::discover::{self, did_you_mean};
 use crate::error::{Exit, Failure, data_of, describe};
-pub(crate) use crate::leaf::parse_leaf;
+pub(crate) use crate::leaf::{parse_leaf, shell_words};
 use crate::output::{self, dumps};
 use crate::registry::{Command, Domain, Effect, GLOBAL_FLAGS};
 use crate::search;
@@ -171,6 +171,12 @@ fn dispatch(
             let ctx = run.ctx(globals, setup, command_line);
             return config::builtin(&words[1..], &ctx, out, err, tty);
         }
+        "init" => {
+            run.path = vec!["init"];
+            globals.timeout = globals.timeout.or(Some(crate::init::TIMEOUT));
+            let ctx = run.ctx(globals, setup, command_line);
+            return crate::init::builtin(domains, &words[1..], ctx, out, err, tty);
+        }
         "usage" => {
             run.path = vec!["usage"];
             let ctx = run.ctx(globals, setup, command_line);
@@ -191,7 +197,7 @@ fn dispatch(
         let names = shown
             .iter()
             .map(|domain| domain.name)
-            .chain(["search", "doctor", "config", "usage"]);
+            .chain(["search", "doctor", "config", "init", "usage"]);
         return Err(unknown("domain", first, "", names, &shown, words, None));
     };
     if let Some(flag) = words[1..words.len().min(3)]
@@ -555,42 +561,6 @@ fn shell_quote(word: &str) -> String {
     } else {
         format!("'{}'", word.replace('\'', r"'\''"))
     }
-}
-
-/// An example line split the way a shell would: whitespace, with single or
-/// double quotes grouping. No escapes; examples do not need them.
-pub(crate) fn shell_words(line: &str) -> Result<Vec<String>, String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut quote: Option<char> = None;
-    for c in line.chars() {
-        match quote {
-            Some(open) if c == open => quote = None,
-            Some(_) => word.push(c),
-            None if c == '\'' || c == '"' => {
-                quote = Some(c);
-                in_word = true;
-            }
-            None if c.is_whitespace() => {
-                if in_word {
-                    words.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-            }
-            None => {
-                word.push(c);
-                in_word = true;
-            }
-        }
-    }
-    if quote.is_some() {
-        return Err("an unclosed quote".to_owned());
-    }
-    if in_word {
-        words.push(word);
-    }
-    Ok(words)
 }
 
 #[cfg(test)]

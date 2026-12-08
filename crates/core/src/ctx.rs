@@ -273,6 +273,24 @@ impl Ctx {
         &self.config
     }
 
+    /// The config read again after `init` wrote it.
+    pub(crate) fn set_config(&mut self, config: Config) {
+        self.config = config;
+    }
+
+    /// A child process that sees this run's environment: the process's own,
+    /// or under a test's `Setup::env` nothing but what the test set, so a
+    /// test never reaches a real `az`, kubeconfig or home directory.
+    pub(crate) fn program(&self, path: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(path);
+        if let Some(pairs) = &self.env {
+            command
+                .env_clear()
+                .envs(pairs.iter().map(|(name, value)| (name, value)));
+        }
+        command
+    }
+
     /// This domain's `[name]` section, with `AGENT_CLI_<NAME>_<KEY>` applied.
     pub fn section<T: DeserializeOwned>(&self, name: &str) -> Result<T> {
         self.config.section(name)

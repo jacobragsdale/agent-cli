@@ -10,13 +10,20 @@
 # only the keys it sets. A credential set there replaces this file's for that
 # entry.
 #
-# Every login here is shared and lives in Key Vault; only Azure signs in as
-# each person (`az login`). KEY_kv = true reads the secret named for the
-# key's place in this file, agentcli-SECTION-ENTRY-KEY, from [core] vault:
-# the reporting-prod connection's password_kv = true is
+# Each person signs in as themselves wherever a service takes an az login:
+# Azure, Azure DevOps, Entra-enabled databases and Redis. The few logins that
+# cannot be personal (a SQL reader, a service account's keys) are shared and
+# live in Key Vault. KEY_kv = true reads the secret named for the key's
+# place in this file, agentcli-SECTION-ENTRY-KEY, from [core] vault: the
+# reporting-prod connection's password_kv = true is
 # agentcli-sql-reporting-prod-password. `agent-cli config` prints each name,
-# `agent-cli config pull` (install.sh runs it) reads them all with the
-# person's az login, and scripts/vault-put.sh puts one in the vault.
+# `agent-cli config pull` (which `agent-cli init` runs) reads them all with
+# the person's az login into RAM, and scripts/vault-put.sh puts one in the
+# vault.
+#
+# policy says what a change meets: "allow" in dev and QA, "confirm" in prod
+# (the agent stops, shows the change and waits for a person's yes, then
+# --confirm-prod), "read_only" where an agent never writes (prod databases).
 #
 # Everything named contoso here is a placeholder. In the team's fork, replace
 # each with the real name, then cut a release (docs/how-to/roll-out-to-a-team.md).
@@ -27,21 +34,25 @@
 # {releases}/latest/VERSION to say when a newer agent-cli is out, and
 # scripts/release-build.sh writes it into install.sh as its default.
 releases = "https://keeper.contoso.example/api/v1/repositories/agent-cli/download"
-# The vault every KEY_kv = true reads. Each teammate needs Key Vault Secrets
-# User on it (or on each agentcli- secret). A secret kept elsewhere is named
-# whole instead: password_kv = "VAULT/SECRET".
-vault = "contoso-kv-dev"
+# The vault every KEY_kv = true reads: one kept for agent-cli alone
+# (kv-agentcli-shared), not an application's dev vault, so the apps and
+# pipelines that read that vault never see these logins, and granting a
+# teammate Key Vault Secrets User here grants nothing else. It holds only
+# read-only and dev logins; a prod credential that must be shared goes in
+# its own prod vault, named whole: password_kv = "VAULT/SECRET". It may also
+# hold this file as the secret agentcli-team-config, so a teammate starts
+# from the vault's name alone: agent-cli init --vault kv-agentcli-shared.
+vault = "kv-agentcli-shared"
 
 [ado]
-# A shared personal access token (a service account's) with Work Items, Code,
-# Build, Test Management, and Project and Team: in ADO everyone is that
-# account, so @me, comments and changes are its. Someone who needs to be
-# themselves sets pat = "..." (or pat_env, pat_cmd) in config.toml.
+# Each person's own az login: @me, comments, votes and changes are theirs.
+# Someone whose machine cannot use az for ADO sets their own token in
+# config.toml instead:
+#   pat_env = "AZURE_DEVOPS_EXT_PAT"     # Work Items, Code, Build, Test Management, Project and Team
 org = "contoso"
 project = ["web", "data"]                # the first is the default --project
 code_project = "web"                     # repos, pull requests, pipelines
 team = ["web team", "data/data team"]    # PROJECT/TEAM for a project other than the first
-pat_kv = true
 
 [confluence]
 # Self-hosted Confluence, the address the browser shows (context path
@@ -58,28 +69,35 @@ registries = "contosoacr"
 search_services = ["contoso-search-dev", "contoso-search-prod"]
 storage_accounts = ["contosolake"]
 
-# One per cluster; `agent-cli aks cluster connect NAME` fetches each person's
-# kubeconfig context for an AKS cluster.
+[kv]
+# Every vault: an agent shows a secret change and waits for a person's yes
+# (there is no per-vault policy, and the list above includes prod).
+policy = "confirm"
+
+# One per cluster. context is the AKS cluster's name, the context
+# `agent-cli aks cluster connect NAME` writes: `agent-cli init` runs it for
+# each one missing from a person's kubeconfig.
 [[k8s.scope]]
 name = "dev"
 context = "contoso-aks-dev"
 namespaces = ["web", "jobs", "airflow"]
+policy = "allow"
 
 [[k8s.scope]]
 name = "prod"
 context = "contoso-aks-prod"
 namespaces = ["web", "jobs", "airflow"]
-read_only = true
+policy = "confirm"
 
 [sql]
 # Where install.sh puts Oracle Instant Client (Basic Light); change both
 # together if it ever moves.
 oracle_client_dir = "~/.local/opt/oracle/instantclient_23_26"
 
-# Shared logins, kept by `agent-cli config pull` and read again on their own
-# when a sign-in fails after a rotation. Prod logins can only read, and
-# read_only = true refuses writes before anything is sent; on SQL Server the
-# login itself is the guard, since it has no read-only session.
+# Shared logins, kept in RAM by `agent-cli config pull` and read again on
+# their own when a sign-in fails after a rotation. Prod logins can only read,
+# and policy = "read_only" refuses writes before anything is sent; on SQL
+# Server the login itself is the guard, since it has no read-only session.
 [[sql.connection]]
 name = "reporting-dev"
 kind = "mssql"
@@ -87,6 +105,7 @@ host = "sql-dev.contoso.example"
 database = "reporting"
 user = "agent_reader"
 password_kv = true
+policy = "allow"
 
 [[sql.connection]]
 name = "reporting-prod"
@@ -95,7 +114,7 @@ host = "sql.contoso.example"
 database = "reporting"
 user = "agent_reader"
 password_kv = true
-read_only = true
+policy = "read_only"
 
 [[sql.connection]]
 name = "ledger-prod"
@@ -105,7 +124,7 @@ port = 1521
 service = "LEDGER"
 user = "AGENT_READER"
 password_kv = true
-read_only = true
+policy = "read_only"
 
 [[sql.connection]]
 name = "orders-prod"
@@ -115,7 +134,7 @@ port = 5432
 database = "orders"
 user = "agent_reader"
 password_kv = true
-read_only = true
+policy = "read_only"
 
 [[sql.connection]]
 # Azure Database for PostgreSQL Flexible Server with Entra sign-in: each
@@ -142,10 +161,12 @@ host = "contoso-orders-qa.redis.cache.windows.net"
 auth = "az"
 
 [[redis.instance]]
+# Each person's Entra ID token, not the cache's access key (which can write
+# and is the same for everyone): a read-only data access policy on the cache
+# for the team's group, allowing INFO, SLOWLOG and CLIENT LIST.
 name = "orders-prod"
 host = "contoso-orders.redis.cache.windows.net"
-password_kv = true                       # an access key
-read_only = true
+auth = "az"
 
 # A shared login of each instance's web UI.
 [[airflow.instance]]
@@ -155,6 +176,7 @@ k8s_scope = "dev"
 dags_repo = "airflow-dags:dags"
 username = "svc_agent"
 password_kv = true
+policy = "allow"
 
 [[airflow.instance]]
 name = "prod"
@@ -163,7 +185,7 @@ k8s_scope = "prod"
 dags_repo = "airflow-dags:dags"
 username = "svc_agent"
 password_kv = true
-read_only = true
+policy = "confirm"
 
 # Control-M answers reads with no sign-in, so the entry has no credential;
 # one that wants a sign-in says so on the first call.
@@ -171,7 +193,7 @@ read_only = true
 name = "prod"
 base_url = "https://ctm-em.contoso.example:8443/automation-api"
 utc_offset = "-05:00"
-read_only = true
+policy = "confirm"
 
 [datadog]
 # A service account's API and application keys.

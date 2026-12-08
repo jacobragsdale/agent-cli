@@ -1,0 +1,14 @@
+#!/bin/sh
+# A kubectl for init's tests: `config view` prints $HOME/kubeconfig.json,
+# or an empty kubeconfig. Shell built-ins only.
+echo "kubectl $*" >> "$HOME/calls.log"
+if [ "$1 $2" = "config view" ]; then
+  if [ -e "$HOME/kubeconfig.json" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do echo "$line"; done < "$HOME/kubeconfig.json"
+  else
+    echo '{"contexts": null, "users": null}'
+  fi
+  exit 0
+fi
+echo "error: the fake kubectl does not know: $*" >&2
+exit 2

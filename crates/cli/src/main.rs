@@ -493,6 +493,55 @@ mod tests {
         assert_search_quality(DOMAINS, &queries);
     }
 
+    /// team/team.toml, the file every teammate gets: every domain reads it,
+    /// and its prod entries wait for a person.
+    #[test]
+    fn the_team_config_reads_cleanly_and_keeps_prod_behind_a_person() {
+        let text = std::fs::read_to_string(Path::new(REPO).join("team/team.toml")).unwrap();
+        let setup = || Setup::fake(FakeTransport::default()).with_config(&text);
+        let config = &setup().config;
+        for domain in DOMAINS {
+            let status = (domain.status)(config);
+            assert!(
+                !status.contains("broken") && !status.contains("not set up"),
+                "{}: {status}",
+                domain.name
+            );
+        }
+        let sections = run(DOMAINS, &["config"], setup()).json()["sections"].clone();
+        let ado = sections["ado"].as_object().unwrap();
+        assert!(
+            ado.keys().all(|key| !key.starts_with("pat")),
+            "ado signs in as each person: {ado:?}"
+        );
+        for (section, list) in [
+            ("k8s", "scope"),
+            ("sql", "connection"),
+            ("redis", "instance"),
+            ("airflow", "instance"),
+            ("controlm", "instance"),
+        ] {
+            for entry in sections[section][list].as_array().unwrap() {
+                let name = entry["name"].as_str().unwrap();
+                let policy = entry["policy"].as_str().unwrap_or("allow");
+                let want: &[&str] = match (section, name.contains("prod")) {
+                    ("sql", true) => &["read_only"],
+                    ("redis", _) => &["allow"],
+                    (_, true) => &["confirm", "read_only"],
+                    (_, false) => &["allow"],
+                };
+                assert!(want.contains(&policy), "{section} {name}: {policy}");
+                assert!(
+                    entry.get("read_only").is_none(),
+                    "{section} {name}: policy, not read_only"
+                );
+            }
+        }
+        let redis = sections["redis"]["instance"].as_array().unwrap();
+        assert!(redis.iter().all(|entry| entry["auth"] == "az"), "{redis:?}");
+        assert_eq!(sections["kv"]["policy"], "confirm");
+    }
+
     /// Doctor names `agent-cli config example DOMAIN` for a domain that is
     /// not set up, so every domain has a section in `config.example.toml`.
     #[test]

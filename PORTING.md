@@ -8,9 +8,9 @@ service. GitHub holds the public repository, which has the team rollout the
 fork lacks: a team config, shared logins in Key Vault, the installer and the
 release pipeline. The fork has work of its own that GitHub never sees.
 
-When you are done, the fork has both, every shared login is a secret in the
-team's dev Key Vault, and the person runs the released agent-cli installed
-the way each teammate will install it.
+When you are done, the fork has both, every shared login is a secret in a
+Key Vault kept for agent-cli alone, and the person runs the released
+agent-cli installed the way each teammate will install it.
 
 Each step ends with what to show the person. Go on only when they agree.
 When something here doesn't match what you find, stop and say so rather
@@ -30,9 +30,14 @@ than working around it.
 - **Code changes** follow `AGENTS.md` and the `agent-cli-dev` skill, and
   `scripts/check.sh --all` passes before every commit.
 
-Below, `VAULT` is the name of the team's dev Key Vault, which holds every
-agent-cli secret for now (prod's too), and `KEEPER` is the Artifact Keeper
-server's host.
+Below, `VAULT` is the name of a Key Vault made for agent-cli's shared logins
+alone (such as `kv-agentcli-shared`), and `KEEPER` is the Artifact Keeper
+server's host. Not an application's dev vault: every app and pipeline that
+reads that vault would read these logins, and the role a teammate needs here
+would also read the apps' secrets. VAULT holds read-only and dev logins; a
+prod credential that must be shared goes in a prod vault, named whole on its
+entry (step 7). If VAULT does not exist yet, ask the person who can create
+one; until then, stop.
 
 ## 1. Merge GitHub's changes into the fork
 
@@ -175,17 +180,23 @@ example, `[[sql.connection]] name = "reporting-prod"`'s `password` becomes
 `agentcli-ado-pat`. It is the name `KEY_kv = true` reads, so derive it
 exactly.
 
-Every login except Azure becomes a shared secret:
+Every login that cannot be personal becomes a shared secret:
 
-- the SQL Server, Oracle and Postgres passwords
-- Redis access keys
+- the SQL Server, Oracle and Postgres passwords of reader logins
 - Airflow logins
-- the ADO and Confluence tokens
+- the Confluence token
 - the Datadog keys
 
-Three kinds of credential don't:
+These don't:
 
-- Anything with `auth = "az"` stays on each person's own `az login`.
+- ADO: each person's own `az login`, so `@me`, comments and changes are
+  theirs. Leave `pat` out of `[ado]`; a person who cannot use az for ADO
+  keeps a `pat_env` in their own `config.toml`.
+- Azure Cache for Redis: `auth = "az"`, each person's Entra ID token, with a
+  read-only data access policy for the team's group, instead of the cache's
+  access key (which can write, and is everyone's). Ask the person who owns
+  the cache for the policy.
+- Anything else with `auth = "az"` (Entra-enabled Postgres, Synapse).
 - Control-M reads with no credential, so drop its username and password.
 - Keeper's public repositories read anonymously.
 
@@ -195,11 +206,9 @@ Also list the settings in `config.toml` that are only the person's, not
 the team's (a local test database, a personal default). They stay in
 `config.toml`.
 
-Tell the person this: with one shared ADO token, everyone is that account
-in ADO, so `@me`, comments and work item changes all belong to it, and so
-does anything in the fork that depends on who is calling. Anyone who needs
-to be themselves keeps their own `pat` in `config.toml`, which replaces the
-team's.
+Tell the person this: a shared ADO token would make everyone that account
+in ADO (`@me`, comments, work item changes, and anything in the fork that
+depends on who is calling), which is why ADO signs in as each person.
 
 Show the person the table, and go on when they confirm it.
 
@@ -213,12 +222,14 @@ real values from the table and from `agent-cli config`:
 - Write each section and entry under the name the person uses today. Entry
   names become secret names, so keep them stable: renaming an entry
   later means renaming its secret.
-- Write each shared credential as `KEY_kv = true` (`password_kv`, `pat_kv`,
+- Write each shared credential as `KEY_kv = true` (`password_kv`,
   `token_kv`, `api_key_kv`, `app_key_kv`), with the non-secret half of the
   login (`user`, `username`) beside it.
-- Set `read_only = true` on every prod entry. A prod SQL Server login must
-  also be a login that can only read, since SQL Server has no read-only
-  session; name any that can write.
+- Set `policy` on every entry: `"allow"` on dev and QA, `"confirm"` on prod
+  clusters, Airflow and Control-M instances and on `[kv]` (a change waits
+  for a person's yes, `--confirm-prod`), `"read_only"` on prod databases. A
+  prod SQL Server login must also be a login that can only read, since SQL
+  Server has no read-only session; name any that can write.
 - Delete the placeholder entries the team doesn't have.
 
 Check it:
@@ -309,12 +320,13 @@ No shared credential stays in it: one written there would replace the
 team's Key Vault one for that entry. Then:
 
 ```sh
+target/release/agent-cli init --skip-aks
 target/release/agent-cli config pull
-target/release/agent-cli doctor
 ```
 
-`config pull` prints one row per secret, and each should say `ok: true`. A
-failure's detail says why:
+`init` checks the network and the az login, reads every secret
+(`config pull`'s rows, summed up) and runs doctor. `config pull` prints one
+row per secret, and each should say `ok: true`. A failure's detail says why:
 
 - **Not found:** the name differs from the vault's; compare steps 3 and 4.
 - **Forbidden:** the account lacks Key Vault Secrets User.
@@ -328,7 +340,8 @@ get in each, on dev and prod entries. `grep -rn "VERIFY(work)" crates`
 lists the assumptions made without a real service. Check those whose
 service you just used, and fix or record what differs.
 
-Show the person `config pull`, `doctor` and what each domain answered.
+Show the person `init`'s summary, `config pull` and what each domain
+answered.
 
 ## 6. Release and install
 
@@ -350,12 +363,17 @@ Then install it as a teammate would:
 curl -fsSL https://KEEPER/api/v1/repositories/agent-cli/download/latest/install.sh | bash
 ```
 
-`install.sh` replaces `team.toml` with the released copy and leaves
-`config.toml` as step 5 wrote it. `which -a agent-cli` should list
-`~/.local/bin/agent-cli` first; an older `cargo install`ed copy earlier on
-the PATH shadows it, so remove that one. `agent-cli doctor`'s first row
-names the release. Show the person doctor and the system prompt line that
-`install.sh` printed.
+`install.sh` replaces `team.toml` with the released copy, leaves
+`config.toml` as step 5 wrote it, and ends with `agent-cli init`, which also
+connects the AKS clusters. It names any other `agent-cli` on the PATH, such
+as an older `cargo install`ed copy in `~/.cargo/bin`; remove that one, so
+`which -a agent-cli` lists `~/.local/bin/agent-cli` first. `agent-cli
+doctor`'s first row names the release. Show the person init's summary, then,
+with their yes, add the agents' line:
+
+```sh
+agent-cli init --install-agent-rules
+```
 
 ## 7. Finish
 
@@ -364,14 +382,16 @@ names the release. Show the person doctor and the system prompt line that
   whether the variables and files the old `KEY_env` and `KEY_cmd` keys read
   (a password exported in `~/.bashrc`) should go too.
 - Teammates each need Key Vault Secrets User on VAULT, one role assignment
-  to the team's Entra group, which the vault's owner may have to make. Then
-  they follow section 5 of `docs/how-to/roll-out-to-a-team.md`. That role on
-  the whole vault also reads the dev apps' secrets. Assigning it on each
-  `agentcli-` secret instead (`--scope VAULT_ID/secrets/NAME`) limits it to
-  these.
-- When prod's secrets move to the prod vault, name each one whole on its
-  entry, `password_kv = "PROD_VAULT/agentcli-sql-reporting-prod-password"`,
-  which overrides `[core] vault`. Then delete the dev copies, which
+  to the team's Entra group, which the vault's owner may have to make. Since
+  VAULT holds agent-cli's logins alone, the role reads nothing else. Then
+  they follow section 5 of `docs/how-to/roll-out-to-a-team.md`.
+- Optionally, store `team/team.toml` itself in VAULT as the secret
+  `agentcli-team-config` (`scripts/vault-put.sh VAULT/agentcli-team-config dev
+  < team/team.toml`, asking first), so a teammate with the binary starts
+  from the vault's name: `agent-cli init --vault VAULT`.
+- A prod credential that must be shared lives in a prod vault, named whole on
+  its entry, `password_kv = "PROD_VAULT/agentcli-sql-reporting-prod-password"`,
+  which overrides `[core] vault`. Then delete any copy in VAULT, which
   `az keyvault secret list --vault-name VAULT --query "[?tags.app=='agent-cli'].name"`
   finds.
 

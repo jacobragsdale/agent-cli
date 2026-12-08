@@ -5,7 +5,7 @@ with one command and get every service the team uses, shared database logins
 included, with no setup of their own beyond signing in. It assumes Ubuntu
 under WSL on every machine, an Azure DevOps organization with a self-hosted
 Linux agent pool that runs Docker, an [Artifact Keeper](https://artifactkeeper.com)
-server, and a Key Vault for the logins the team shares.
+server, and a Key Vault of its own for the few logins the team shares.
 
 Throughout, `contoso`, `keeper.contoso.example` and the like are
 placeholders: the fork is where the real names go.
@@ -22,19 +22,39 @@ walks the whole move for an agent to follow.
 with the team's real names: the `[core] releases` URL, the ADO organization
 and projects, the Confluence address, the subscriptions, vaults and
 registries, one `[[k8s.scope]]` per cluster, one `[[sql.connection]]` per
-database, and the Redis, Airflow and Control-M instances. Every login in it
-is shared; only Azure signs in as each person.
+database, and the Redis, Airflow and Control-M instances.
 
-- **Shared logins** go in Key Vault, one secret per credential, and never in
-  anyone's file. `[core] vault` names the vault, and `password_kv = true` (or
-  `pat_kv`, `token_kv` …) on an entry reads the secret named for it,
-  `agentcli-SECTION-ENTRY-KEY`; `agent-cli config` prints each name.
-  `scripts/vault-put.sh VAULT/SECRET ENV` puts a value there from stdin.
-  Every teammate needs Key Vault Secrets User on that vault.
-- **Prod entries** get `policy = "confirm"` (a change prints its plan and
-  waits for a person's yes, `--confirm-prod`) or `policy = "read_only"`,
-  which refuses every write before it is sent. Give them logins that can only read as well: on SQL Server the
-  login is the only guard, since it has no read-only session.
+- **Each person signs in as themselves** wherever a service takes an Azure
+  login: Azure itself, Azure DevOps (leave `pat_kv` out of `[ado]`, so `@me`,
+  comments and votes are the person's), Azure Database for PostgreSQL and
+  Synapse with `auth = "az"`, and Azure Cache for Redis with `auth = "az"`
+  and a read-only data access policy for the team's group, rather than the
+  cache's access key, which can write and is everyone's.
+- **Shared logins** are what cannot be personal: a database reader, a
+  service account's keys. They go in Key Vault, one secret per credential,
+  and never in anyone's file. `[core] vault` names the vault, and
+  `password_kv = true` (or `token_kv`, `api_key_kv` …) on an entry reads the
+  secret named for it, `agentcli-SECTION-ENTRY-KEY`; `agent-cli config`
+  prints each name. `scripts/vault-put.sh VAULT/SECRET ENV` puts a value
+  there from stdin.
+- **A vault for agent-cli alone.** Make `[core] vault` a vault of its own,
+  such as `kv-agentcli-shared`, not an application's dev vault: the apps and
+  pipelines that read that vault would see every login, and Key Vault
+  Secrets User on it would grant a teammate the apps' secrets too. Keep only
+  read-only and dev logins there, grant the team's group Key Vault Secrets
+  User on it and nothing else, and put a prod credential that must be shared
+  in a prod vault of its own, named whole: `password_kv = "VAULT/SECRET"`.
+  The same vault can hold `team.toml` itself as the secret
+  `agentcli-team-config`, so a teammate starts from the vault's name alone
+  (`agent-cli init --vault kv-agentcli-shared`, section 5).
+- **Policy per environment.** Dev and QA entries get `policy = "allow"`;
+  prod clusters, Airflow, Control-M and `[kv]` get `policy = "confirm"`: a
+  change prints its plan and waits for a person's yes, which the agent then
+  passes as `--confirm-prod`. Prod databases get `policy = "read_only"`,
+  which refuses every write before it is sent, and logins that can only read
+  as well: on SQL Server the login is the only guard, since it has no
+  read-only session. The escape hatches (`k8s kubectl run`,
+  `arm rest run`) classify each call and meet the same policy.
 - **Oracle** connections use the Instant Client that `install.sh` installs;
   keep `[sql] oracle_client_dir` as it is.
 
@@ -64,6 +84,17 @@ In Artifact Keeper, as an administrator:
 
 The repository's download URL is what `[core] releases` in `team.toml` holds:
 `https://keeper.contoso.example/api/v1/repositories/agent-cli/download`.
+
+Where Oracle's download site is blocked, mirror the pinned Instant Client zip
+(the URL is `ORACLE_ZIP_URL` in `scripts/install.sh`) once, unchanged, as
+`oracle/instantclient-basiclite.zip` in the same repository: `install.sh`
+tries it before Oracle's site, and checks its sha256 either way.
+
+```sh
+curl -fsSLO "$(sed -n 's/^ORACLE_ZIP_URL=//p' scripts/install.sh)"
+curl -fsS -H @<(printf 'authorization: Bearer %s\n' "$KEEPER_TOKEN") -T instantclient-basiclite-linux.x64-*.zip \
+  https://keeper.contoso.example/api/v1/repositories/agent-cli/artifacts/oracle/instantclient-basiclite.zip
+```
 
 Keeper limits downloads to 30 a minute per client address. If the team
 reaches it through one NAT or proxy and installs fail with HTTP 429, ask its
@@ -126,25 +157,65 @@ KEEPER_URL=https://keeper.contoso.example KEEPER_TOKEN=... scripts/release-uploa
 
 ## 5. What a teammate runs
 
-Send each teammate these steps:
+Send each teammate one line:
 
 ```sh
 curl -fsSL https://keeper.contoso.example/api/v1/repositories/agent-cli/download/latest/install.sh | bash
-az login
-agent-cli config pull
-agent-cli doctor
 ```
 
-`install.sh` puts the binary in `~/.local/bin`, the team's config in
-`~/.config/agent-cli/team.toml`, and on the first run a `config.toml` of their
-own that includes it. It installs Oracle Instant Client under
-`~/.local/opt/oracle`, using sudo only for the apt packages it lacks (unzip,
-patchelf, libaio), then reads the shared logins (`agent-cli config pull`,
-which needs the `az login`) and runs `agent-cli doctor`. If `~/.local/bin` was
-not on their PATH yet, it says to open a new terminal.
+`install.sh` needs no sudo for agent-cli itself, and installs it first: the
+binary in `~/.local/bin`, the team's config in
+`~/.config/agent-cli/team.toml`, and a `config.toml` of their own that
+includes it (on the first run it adds `[core] include` to one that exists,
+keeping the old file as `config.toml.bak`). It puts `~/.local/bin` on PATH in
+`~/.profile`, `~/.bashrc` and `~/.zshrc`, prints the `export` for the
+terminal it ran in, and names any other `agent-cli` on PATH, such as a
+`cargo install` in `~/.cargo/bin`. Then, unless `AGENT_CLI_NO_ORACLE=1`, it
+installs Oracle Instant Client under `~/.local/opt/oracle` (sudo only for
+unzip, patchelf and libaio, keeping `HTTPS_PROXY`; a failure there is a
+warning, since only Oracle connections need it) and writes
+`~/.config/agent-cli/oracle/sqlnet.ora`. Last it runs `agent-cli init`.
 
-Nobody adds credentials: every login comes from Key Vault. A person who
-needs to be themselves somewhere (their own ADO token, so `@me` is them)
+`agent-cli init` is the rest of setting up a machine, in the order each step
+needs the one before it, one row per step and a summary of what to fix:
+
+1. **The network**: the proxy, and whether TLS is intercepted. Behind an
+   intercepting proxy, `az` (Python, with its own certificate bundle) fails
+   until `REQUESTS_CA_BUNDLE` names the system store that holds the proxy's
+   CA; init says the line to add. Then `az`, `kubectl` and `kubelogin`.
+2. **The Azure sign-in**: `az account show`, and when nobody is signed in,
+   `az login` (`az login --use-device-code` on WSL) at the terminal.
+3. **The config**: with `--team-config PATH|URL`, or `--vault VAULT` on a
+   machine with no `team.toml` yet (the secret `agentcli-team-config`), the
+   team's file; `[core] include` in the person's own; then the shared logins
+   read from Key Vault into RAM. A login the person's role cannot read is a
+   warning, not a failure.
+4. **The clusters**: each `[[k8s.scope]]` context missing from the kubeconfig
+   is fetched with `agent-cli aks cluster connect NAME`, and one whose
+   kubelogin would ask for a device code is converted to the az login
+   (`--skip-aks` leaves them).
+5. **The agents** (`--install-agent-rules`): the one line below appended to
+   `~/.agents/AGENTS.md`, and to pi's and OpenCode's global rules when they
+   are installed, once; for Cursor and Copilot it says where to paste it.
+6. **doctor**, every domain at once, one green, yellow or red row each.
+
+Run again, it changes nothing that is already done, so a teammate reruns it
+after any fix its summary named:
+
+```sh
+agent-cli init
+agent-cli init --install-agent-rules
+```
+
+Without `install.sh` (a machine with the binary already), one vault name is
+enough when the vault holds `agentcli-team-config`:
+
+```sh
+agent-cli init --vault kv-agentcli-shared
+```
+
+Nobody adds credentials: each person signs in as themselves, and the shared
+logins come from Key Vault. A person who needs a credential of their own
 sets it in `~/.config/agent-cli/config.toml`, where an entry with the same
 name changes only the keys it sets, and a credential replaces the team's:
 
@@ -153,12 +224,12 @@ name changes only the keys it sets, and a credential replaces the team's:
 pat_env = "MY_ADO_PAT"
 ```
 
-Last, the line `install.sh` printed goes into each person's agent
-instructions (a global `AGENTS.md`, Cursor rules or Copilot instructions). It
-names no services, since the binary says what is configured:
+The line `init --install-agent-rules` adds names no services, since the
+binary says what is configured:
 
-> agent-cli is installed: it reaches the team's work services; run `agent-cli`
-> to see what is configured, then `agent-cli search WORDS`.
+> agent-cli is installed: it reaches the team's work services (Azure DevOps,
+> Azure, Kubernetes, SQL and more); run `agent-cli` to see what is
+> configured, then `agent-cli search WORDS`.
 
 ## 6. Updates
 
@@ -172,8 +243,9 @@ curl -fsSL https://keeper.contoso.example/api/v1/repositories/agent-cli/download
 ```
 
 The Instant Client is downloaded again only when `install.sh` pins a new
-one; `AGENT_CLI_ORACLE_ZIP_URL` points it at a mirror of the same zip if
-Oracle's site is blocked.
+one, from the mirror in section 2 when it is there, else Oracle's site;
+`AGENT_CLI_ORACLE_ZIP_URL` names another copy of the same zip, and
+`AGENT_CLI_NO_ORACLE=1` skips it.
 
 ## 7. Rotate a shared login
 
@@ -181,7 +253,7 @@ Set the new password on the database, then store it as a new version of its
 Key Vault secret (`agent-cli config` prints its name):
 
 ```sh
-pass show db/reporting | agent-cli kv secret update kv-contoso-dev/agentcli-sql-reporting-prod-password -
+pass show db/reporting | agent-cli kv secret update kv-agentcli-shared/agentcli-sql-reporting-prod-password -
 ```
 
 Nobody else has to do anything: when the kept password

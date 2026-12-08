@@ -1,0 +1,14 @@
+#!/bin/sh
+# An az for init's tests: signed in when $HOME/signed-in exists. Shell
+# built-ins only, since the test's PATH holds nothing but this directory.
+echo "az $*" >> "$HOME/calls.log"
+if [ "$1 $2" = "account show" ]; then
+  if [ -e "$HOME/signed-in" ]; then
+    echo '{"name": "contoso-dev", "user": {"name": "ops@contoso.example"}}'
+    exit 0
+  fi
+  echo "ERROR: Please run 'az login' to setup account." >&2
+  exit 1
+fi
+echo "ERROR: the fake az does not know: $*" >&2
+exit 2

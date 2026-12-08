@@ -367,6 +367,13 @@ impl Config {
         forms.map(|k| self.core(&k))
     }
 
+    /// The file's new `text`, same variables: what `init` sees after writing.
+    pub(crate) fn reread(&self, text: Option<&str>) -> Self {
+        let mut parsed = Self::parse(self.path.clone(), text, self.env.clone());
+        parsed.az = self.az;
+        parsed
+    }
+
     /// The merged file, when it could be read.
     pub(crate) fn merged(&self) -> Option<&Table> {
         self.table.as_ref().ok()

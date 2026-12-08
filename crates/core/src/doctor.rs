@@ -135,10 +135,10 @@ const WORKERS: usize = 4;
 /// The most one wait in a domain's checks may take: a request, an `az`
 /// token, a kubectl. A hang (kubelogin on a device-code prompt) then costs
 /// this, and the other domains still get their turn.
-const PROBE_CAP: Duration = Duration::from_secs(8);
+pub(crate) const PROBE_CAP: Duration = Duration::from_secs(8);
 
 /// Each domain's checks, `WORKERS` at a time, in the order given.
-fn probe_all(ctx: &Ctx, domains: &[&Domain]) -> Vec<Vec<Check>> {
+pub(crate) fn probe_all(ctx: &Ctx, domains: &[&Domain]) -> Vec<Vec<Check>> {
     let next = AtomicUsize::new(0);
     let results: Mutex<Vec<Option<Vec<Check>>>> = Mutex::new(vec![None; domains.len()]);
     let work = || {

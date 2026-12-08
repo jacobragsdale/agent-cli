@@ -10,8 +10,9 @@ every change honours `--dry-run` and `--yes`.
 ## Install
 
 From your team's release in Artifact Keeper (Ubuntu or WSL Ubuntu, 22.04 or
-newer): the binary, the team's config and Oracle Instant Client in one step;
-run it again to update:
+newer): the binary, the team's config and Oracle Instant Client in one step,
+then `agent-cli init` (the network, your az login, the team's logins from
+Key Vault, the AKS clusters, doctor); run it again to update:
 
 ```sh
 curl -fsSL https://keeper.contoso.example/api/v1/repositories/agent-cli/download/latest/install.sh | bash
@@ -31,7 +32,8 @@ Oracle connections also need Oracle Instant Client at run time; nothing else
 does. To tell your agents the tool exists, one line in a global `CLAUDE.md` or
 `AGENTS.md` is enough, and it need name no services: "agent-cli is installed:
 it reaches your work services; run `agent-cli` to see what is configured,
-then `agent-cli search WORDS`."
+then `agent-cli search WORDS`." `agent-cli init --install-agent-rules` adds it
+to `~/.agents/AGENTS.md` (and pi's and OpenCode's rules) once.
 
 ## Configure
 

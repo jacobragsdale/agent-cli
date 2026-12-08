@@ -36,6 +36,7 @@ an import error, ship and verify, the four cluster traces) and what a miss
 says. Run one:
 `cargo test -p agent-cli --features fixtures --test world_dd`.
 `tests/ado.rs`, `sql.rs`, `e2e.rs`: end-to-end runs of the real binary.
+`tests/install_sh.rs`: `bash -n` and `scripts/install-test.sh` (install.sh's steps).
 `tests/live_ado.rs`: the work item commands against a live sandbox, off
 unless `AGENT_CLI_TEST_ADO=1` and `AGENT_CLI_TEST_ADO_CONFIG` names its
 config (`docs/first-live-run.md`).
